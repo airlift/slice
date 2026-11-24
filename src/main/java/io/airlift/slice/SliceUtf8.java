@@ -51,6 +51,16 @@ public final class SliceUtf8
     // (unlike isUtf8, which requires the module for slices of at least VECTOR_UTF8_THRESHOLD bytes).
     private static final boolean HAS_VECTOR_API = ModuleLayer.boot().findModule("jdk.incubator.vector").isPresent();
 
+    // On x86 Long.bitCount is a single popcnt, and loops over it are vectorized, so it beats the multiply-shift sum.
+    // On AArch64 it moves the value to a NEON register and back for every word, so sum the bytes with a multiply instead.
+    private static final boolean SUM_BYTES_WITH_MULTIPLY = "aarch64".equals(System.getProperty("os.arch"));
+
+    // countCodePoints adds one 0/1 flag per byte lane for each 8-byte word, so after n words each lane is at
+    // most n and the eight lanes sum to at most 8n. The multiply-shift reduction reads that sum from a single
+    // byte, so it must stay at or below 255: n <= 31 words (248 bytes). With 32 words, 256 continuation
+    // bytes in a row would sum to 256 and wrap to 0.
+    private static final int MAX_ACCUMULATED_BYTES = 31 * 8;
+
     // Inputs at least this long are validated with the Vector API; shorter inputs use SWAR.
     // This is the smallest vector length; inputs shorter than the actual vector length also use SWAR.
     private static final int VECTOR_UTF8_THRESHOLD = 16;
@@ -329,13 +339,38 @@ public final class SliceUtf8
 
         int end = offset + length;
         int continuationBytesCount = 0;
-        int lastLongStart = end - 8;
-        for (; offset <= lastLongStart; offset += 8) {
-            // Count bytes which are NOT the start of a code point
-            continuationBytesCount += countContinuationBytes((long) LONG_HANDLE.get(utf8, utf8Offset + offset));
+
+        // Process 8 bytes at a time
+        int end8 = offset + (length & 0x7FFF_FFF8);
+        if (!SUM_BYTES_WITH_MULTIPLY) {
+            for (; offset < end8; offset += 8) {
+                continuationBytesCount += countContinuationBytes((long) LONG_HANDLE.get(utf8, utf8Offset + offset));
+            }
+        }
+        else if (offset < end8) {
+            // Accumulate up to MAX_ACCUMULATED_BYTES per reduction instead of reducing every word
+            if (end8 - offset <= MAX_ACCUMULATED_BYTES) {
+                long acc = 0;
+                for (; offset < end8; offset += 8) {
+                    long word = (long) LONG_HANDLE.get(utf8, utf8Offset + offset);
+                    acc += ((word >>> 1) & (~word & 0x4040_4040_4040_4040L)) >>> 6;
+                }
+                continuationBytesCount = (int) ((acc * 0x0101_0101_0101_0101L) >>> 56);
+            }
+            else {
+                while (offset < end8) {
+                    int chunkEnd = offset + Math.min(end8 - offset, MAX_ACCUMULATED_BYTES);
+                    long acc = 0;
+                    for (; offset < chunkEnd; offset += 8) {
+                        long word = (long) LONG_HANDLE.get(utf8, utf8Offset + offset);
+                        acc += ((word >>> 1) & (~word & 0x4040_4040_4040_4040L)) >>> 6;
+                    }
+                    continuationBytesCount += (int) ((acc * 0x0101_0101_0101_0101L) >>> 56);
+                }
+            }
         }
         // Enough bytes left for 32 bits?
-        if (offset <= end - 4) {
+        if (end - offset >= 4) {
             // Count bytes which are NOT the start of a code point
             continuationBytesCount += countContinuationBytes((int) INT_HANDLE.get(utf8, utf8Offset + offset));
 
@@ -2315,6 +2350,11 @@ public final class SliceUtf8
 
     private static int countContinuationBytes(int i32)
     {
+        if (SUM_BYTES_WITH_MULTIPLY) {
+            // Each byte becomes 1 if it matches 0b10xx_xxxx, else 0, then the 4 bytes are summed by a multiply
+            int continuationBytes = ((i32 >>> 1) & (~i32 & 0x4040_4040)) >>> 6;
+            return (continuationBytes * 0x0101_0101) >>> 24;
+        }
         // see below
         i32 = ((i32 & TOP_MASK32) >>> 1) & (~i32);
         return Integer.bitCount(i32);
@@ -2329,6 +2369,11 @@ public final class SliceUtf8
         //    position if the byte matched.
         // 4. Count the number of bits in the result, which is the number of bytes
         //    that matched.
+        if (SUM_BYTES_WITH_MULTIPLY) {
+            // Same as above with the 7th bit shifted down to bit 0, so the 8 bytes can be summed by a multiply
+            long continuationBytes = ((i64 >>> 1) & (~i64 & 0x4040_4040_4040_4040L)) >>> 6;
+            return (int) ((continuationBytes * 0x0101_0101_0101_0101L) >>> 56);
+        }
         i64 = ((i64 & TOP_MASK64) >>> 1) & (~i64);
         return Long.bitCount(i64);
     }
