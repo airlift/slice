@@ -1110,6 +1110,7 @@ public final class SliceUtf8
     private static int firstNonWhitespacePosition(byte[] utf8, int utf8Offset, int utf8Length)
     {
         int position = 0;
+        boolean asciiRun = false;
         while (position < utf8Length) {
             int value = utf8[utf8Offset + position] & 0xFF;
             if (value < 0x80) {
@@ -1117,6 +1118,17 @@ public final class SliceUtf8
                     break;
                 }
                 position++;
+                // Skip a run of ASCII white space a word at a time, once two white space bytes in a row show
+                // a run: single ASCII white space between multibyte white space would fail the word test
+                while (asciiRun && position <= utf8Length - Long.BYTES) {
+                    long nonWhitespace = asciiNonWhitespaceBytes((long) LONG_HANDLE.get(utf8, utf8Offset + position));
+                    if (nonWhitespace != 0) {
+                        position += Long.numberOfTrailingZeros(nonWhitespace) >>> 3;
+                        break;
+                    }
+                    position += Long.BYTES;
+                }
+                asciiRun = true;
                 continue;
             }
 
@@ -1124,10 +1136,24 @@ public final class SliceUtf8
             if (codePoint < 0 || !WHITESPACE_CODE_POINTS[codePoint]) {
                 break;
             }
+            asciiRun = false;
 
             position += lengthOfCodePoint(codePoint);
         }
         return position;
+    }
+
+    /**
+     * Returns the top bit of every byte of the word that is not ASCII white space
+     * (U+0009..U+000D and U+001C..U+0020, as {@link Character#isWhitespace}); non-ASCII bytes are flagged too.
+     */
+    private static long asciiNonWhitespaceBytes(long word)
+    {
+        // Per byte range tests on the low 7 bits: adding 0x80 - low sets the top bit when the byte is >= low
+        long ascii = word & ~TOP_MASK64;
+        long tabToCarriageReturn = (ascii + 0x7777_7777_7777_7777L) & ~(ascii + 0x7272_7272_7272_7272L);
+        long fileSeparatorToSpace = (ascii + 0x6464_6464_6464_6464L) & ~(ascii + 0x5F5F_5F5F_5F5F_5F5FL);
+        return ~((tabToCarriageReturn | fileSeparatorToSpace) & ~word) & TOP_MASK64;
     }
 
     // This function mirrors firstNonWhitespacePosition but uses a caller-provided match set.
@@ -1239,6 +1265,7 @@ public final class SliceUtf8
     private static int lastNonWhitespacePosition(byte[] utf8, int utf8Offset, int utf8Length, int minPosition)
     {
         int position = utf8Length;
+        boolean asciiRun = false;
         while (minPosition < position) {
             int value = utf8[utf8Offset + position - 1] & 0xFF;
             if (value < 0x80) {
@@ -1246,6 +1273,16 @@ public final class SliceUtf8
                     break;
                 }
                 position--;
+                // Skip a run of ASCII white space a word at a time, once two white space bytes in a row show a run
+                while (asciiRun && position - Long.BYTES >= minPosition) {
+                    long nonWhitespace = asciiNonWhitespaceBytes((long) LONG_HANDLE.get(utf8, utf8Offset + position - Long.BYTES));
+                    if (nonWhitespace != 0) {
+                        position -= Long.numberOfLeadingZeros(nonWhitespace) >>> 3;
+                        break;
+                    }
+                    position -= Long.BYTES;
+                }
+                asciiRun = true;
                 continue;
             }
 
@@ -1274,6 +1311,7 @@ public final class SliceUtf8
                 break;
             }
             position -= codePointLength;
+            asciiRun = false;
         }
         return position;
     }
