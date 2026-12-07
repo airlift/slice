@@ -591,6 +591,20 @@ public class TestSliceUtf8
     }
 
     @Test
+    public void testCompareUtf16BEIllegalSequenceInCommonPrefix()
+    {
+        byte[] prefix = "0123456789abcdef".getBytes(UTF_8);
+        for (byte[] invalidSequence : INVALID_SEQUENCES) {
+            Slice leftSlice = new Slice(concat(prefix, invalidSequence, new byte[] {'a'}));
+            Slice rightSlice = new Slice(concat(prefix, invalidSequence, new byte[] {'b'}));
+            assertThatThrownBy(() -> compareUtf16BE(leftSlice, rightSlice))
+                    .isInstanceOf(InvalidUtf8Exception.class);
+            assertThatThrownBy(() -> compareUtf16BE(rightSlice, leftSlice))
+                    .isInstanceOf(InvalidUtf8Exception.class);
+        }
+    }
+
+    @Test
     public void testCompareUtf16BECodePoint()
     {
         for (int leftCodePoint : UTF_16_TESTING_CODE_POINTS) {
@@ -785,6 +799,16 @@ public class TestSliceUtf8
             }
             if (!toLowerCase(mixedCase).equals(utf8Slice("a".repeat(40) + "öé" + "a".repeat(40)))) {
                 throw new AssertionError("toLowerCase failed on mixed slice without vector module");
+            }
+
+            // Verify the UTF-8 validation of fixInvalidUtf8 and compareUtf16BE falls back to SWAR on valid non-ASCII input
+            Slice nonAscii = utf8Slice("é".repeat(40) + "😀".repeat(8));
+            if (!fixInvalidUtf8(nonAscii).equals(nonAscii)) {
+                throw new AssertionError("fixInvalidUtf8 failed on non-ASCII slice without vector module");
+            }
+            Slice nonAsciiOther = utf8Slice("é".repeat(40) + "😁".repeat(8));
+            if (compareUtf16BE(nonAscii, nonAsciiOther) >= 0 || compareUtf16BE(nonAsciiOther, nonAscii) <= 0 || compareUtf16BE(nonAscii, nonAscii) != 0) {
+                throw new AssertionError("compareUtf16BE failed on non-ASCII slices without vector module");
             }
 
             // Verify countCodePoints and offsetOfCodePoint fall back to SWAR without loading Utf8Vector
