@@ -14,6 +14,7 @@
 package io.airlift.slice;
 
 import jdk.incubator.vector.ByteVector;
+import jdk.incubator.vector.LongVector;
 import jdk.incubator.vector.VectorMask;
 import jdk.incubator.vector.VectorShuffle;
 import jdk.incubator.vector.VectorSpecies;
@@ -22,6 +23,7 @@ import java.util.Arrays;
 
 import static jdk.incubator.vector.VectorOperators.IS_NEGATIVE;
 import static jdk.incubator.vector.VectorOperators.LSHR;
+import static jdk.incubator.vector.VectorOperators.LT;
 import static jdk.incubator.vector.VectorOperators.NE;
 import static jdk.incubator.vector.VectorOperators.SUSUB;
 import static jdk.incubator.vector.VectorOperators.XOR;
@@ -36,7 +38,7 @@ final class Utf8Vector
 {
     // Table lookups index 16 entries, so the species must have at least 16 lanes
     private static final VectorSpecies<Byte> SPECIES = ByteVector.SPECIES_PREFERRED.length() >= 16 ? ByteVector.SPECIES_PREFERRED : ByteVector.SPECIES_128;
-    private static final int LENGTH = SPECIES.length();
+    static final int LENGTH = SPECIES.length();
     private static final int UNROLLED_LENGTH = 4 * LENGTH;
 
     // Error classes. Each error is flagged when it appears in all three tables for a pair of
@@ -95,6 +97,29 @@ final class Utf8Vector
     private static final VectorMask<Byte>[] TAIL_MASKS = tailMasks();
 
     private Utf8Vector() {}
+
+    /**
+     * Counts the continuation bytes (10xx_xxxx) in {@code blocks} blocks of {@link #LENGTH} bytes at {@code offset}.
+     */
+    static int countContinuationBytes(byte[] bytes, int offset, int blocks)
+    {
+        int count = 0;
+        while (blocks > 0) {
+            // Count per byte lane, which cannot overflow within 255 blocks, then sum the lanes
+            int chunk = Math.min(blocks, 255);
+            ByteVector counts = ByteVector.zero(SPECIES);
+            for (int end = offset + chunk * LENGTH; offset < end; offset += LENGTH) {
+                // Continuation bytes are -128..-65 as signed bytes; the mask lanes are -1 as a vector
+                counts = counts.sub(ByteVector.fromArray(SPECIES, bytes, offset).compare(LT, (byte) -64).toVector());
+            }
+            LongVector longs = counts.reinterpretAsLongs();
+            for (int lane = 0; lane < longs.length(); lane++) {
+                count += SliceUtf8.sumByteLanes(longs.lane(lane));
+            }
+            blocks -= chunk;
+        }
+        return count;
+    }
 
     static boolean isUtf8(byte[] bytes, int offset, int length)
     {

@@ -45,10 +45,12 @@ public final class SliceUtf8
 
     private static final int TOP_MASK32 = 0x8080_8080;
     private static final long TOP_MASK64 = 0x8080_8080_8080_8080L;
+    private static final long LOWEST_BITS64 = 0x0101_0101_0101_0101L;
 
     // Inputs at least this long are validated with the Vector API; shorter inputs use SWAR.
     // This is the smallest vector length; inputs shorter than the actual vector length also use SWAR.
     private static final int VECTOR_UTF8_THRESHOLD = 16;
+    private static final boolean VECTOR_API_AVAILABLE = ModuleLayer.boot().findModule("jdk.incubator.vector").isPresent();
 
     private static final int[] LOWER_CODE_POINTS;
     private static final int[] UPPER_CODE_POINTS;
@@ -171,6 +173,15 @@ public final class SliceUtf8
             word = loadPartialWord(utf8, utf8Offset, remaining);
         }
         return ((word & TOP_MASK64) | expected) == 0 || validateUtf8Word(word, previousByte(utf8, utf8Offset, tailOffset), expected) >= 0;
+    }
+
+    /**
+     * Sums the eight unsigned byte lanes of a word.
+     */
+    static int sumByteLanes(long lanes)
+    {
+        long pairs = (lanes & 0x00FF_00FF_00FF_00FFL) + ((lanes >>> 8) & 0x00FF_00FF_00FF_00FFL);
+        return (int) ((pairs * 0x0001_0001_0001_0001L) >>> 48);
     }
 
     private static long previousByte(byte[] utf8, int utf8Offset, int offset)
@@ -297,9 +308,27 @@ public final class SliceUtf8
         int end = offset + length;
         int continuationBytesCount = 0;
         int lastLongStart = end - 8;
-        for (; offset <= lastLongStart; offset += 8) {
-            // Count bytes which are NOT the start of a code point
+        if (VECTOR_API_AVAILABLE && length >= 4 * Utf8Vector.LENGTH) {
+            int vectorLength = length - length % Utf8Vector.LENGTH;
+            continuationBytesCount = Utf8Vector.countContinuationBytes(utf8, utf8Offset + offset, vectorLength / Utf8Vector.LENGTH);
+            offset += vectorLength;
+        }
+        if (length < 2 * Long.BYTES && offset <= lastLongStart) {
+            // A single word: one bit count is cheaper than summing lanes
             continuationBytesCount += countContinuationBytes((long) LONG_HANDLE.get(utf8, utf8Offset + offset));
+            offset += Long.BYTES;
+        }
+        while (offset <= lastLongStart) {
+            // Add up a 0 or 1 per byte lane, which cannot overflow a lane within 255 words, and only
+            // then sum the lanes: cheaper than a population count of every word.
+            int blockEnd = offset + Math.min(lastLongStart - offset, 254 * Long.BYTES);
+            long lanes = 0;
+            for (; offset <= blockEnd; offset += Long.BYTES) {
+                long word = (long) LONG_HANDLE.get(utf8, utf8Offset + offset);
+                // 1 in the lowest bit of every byte which is NOT the start of a code point (10xx_xxxx)
+                lanes += (word >>> 7) & ~(word >>> 6) & LOWEST_BITS64;
+            }
+            continuationBytesCount += sumByteLanes(lanes);
         }
         // Enough bytes left for 32 bits?
         if (offset <= end - 4) {
@@ -1660,16 +1689,36 @@ public final class SliceUtf8
         }
 
         int correctIndex = codePointCount + position;
+        // A block holds at most LENGTH code points, so the next (correctIndex - position) / LENGTH blocks are
+        // all consumed before the target is found: count their continuation bytes with the Vector API
+        if (VECTOR_API_AVAILABLE) {
+            while (true) {
+                int blocks = Math.min(correctIndex - position, utf8Length - position) / Utf8Vector.LENGTH;
+                if (blocks < 4) {
+                    break;
+                }
+                correctIndex += Utf8Vector.countContinuationBytes(utf8, utf8Offset + position, blocks);
+                position += blocks * Utf8Vector.LENGTH;
+            }
+        }
+
         // Length rounded to 8 bytes
         int length8 = (utf8Length & 0x7FFF_FFF8) - 8;
         // process 8 bytes at a time
         // at most this can find 8 code points (if they are all US_ASCII), so this
         // is only called if there are at least 8 more code points needed
         while (position < length8 && correctIndex >= position + 8) {
-            // Count bytes which are NOT the start of a code point
-            correctIndex += countContinuationBytes((long) LONG_HANDLE.get(utf8, utf8Offset + position));
-
-            position += 8;
+            // A word holds at most 8 code points, so the next (correctIndex - position) / 8 words are all
+            // consumed before the target is found: add up their continuation flags per byte lane (a lane
+            // cannot overflow within 255 words) and sum the lanes once, instead of a bit count per word.
+            int words = Math.min(Math.min((correctIndex - position) >>> 3, (length8 - position + 7) >>> 3), 255);
+            long lanes = 0;
+            for (int blockEnd = position + words * 8; position < blockEnd; position += 8) {
+                long word = (long) LONG_HANDLE.get(utf8, utf8Offset + position);
+                // 1 in the lowest bit of every byte which is NOT the start of a code point (10xx_xxxx)
+                lanes += (word >>> 7) & ~(word >>> 6) & LOWEST_BITS64;
+            }
+            correctIndex += sumByteLanes(lanes);
         }
         // Length rounded to 4 bytes
         int length4 = (utf8Length & 0x7FFF_FFFC) - 4;
