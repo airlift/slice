@@ -49,11 +49,13 @@ public final class SliceUtf8
     // isAscii (backing reverse, fixInvalidUtf8, toCodePoints and codePointByteLengths),
     // toUpperCase, toLowerCase, countCodePoints and offsetOfCodePoint fall back to scalar/SWAR
     // paths instead of requiring jdk.incubator.vector (unlike isUtf8, which requires the module
-    // for slices of at least VECTOR_UTF8_THRESHOLD bytes).
+    // for slices of at least VECTOR_UTF8_THRESHOLD bytes). The validation in fixInvalidUtf8 and
+    // compareUtf16BE goes through isUtf8WithFallback, which falls back to SWAR as well.
     private static final boolean HAS_VECTOR_API = ModuleLayer.boot().findModule("jdk.incubator.vector").isPresent();
 
     // Inputs at least this long enter Utf8Vector.isUtf8, which uses the Vector API (checking
     // inputs shorter than the preferred vector width for ASCII before falling back to SWAR).
+    // compareUtf16BE also uses it as the minimum length of a common prefix worth validating.
     private static final int VECTOR_UTF8_THRESHOLD = 16;
 
     private static final int[] LOWER_CODE_POINTS;
@@ -171,6 +173,14 @@ public final class SliceUtf8
             return isUtf8Raw(utf8.byteArray(), utf8.byteArrayOffset(), length);
         }
         return Utf8Vector.isUtf8(utf8.byteArray(), utf8.byteArrayOffset(), length);
+    }
+
+    private static boolean isUtf8WithFallback(byte[] utf8, int utf8Offset, int utf8Length)
+    {
+        if (HAS_VECTOR_API && utf8Length >= VECTOR_UTF8_THRESHOLD) {
+            return Utf8Vector.isUtf8(utf8, utf8Offset, utf8Length);
+        }
+        return isUtf8Raw(utf8, utf8Offset, utf8Length);
     }
 
     static boolean isUtf8Raw(byte[] utf8, int utf8Offset, int utf8Length)
@@ -550,6 +560,24 @@ public final class SliceUtf8
     {
         int offset = 0;
         int equalPrefixLength = Math.min(leftLength, rightLength);
+
+        // Skip the common prefix found by a vectorized mismatch: when it is valid UTF-8 it holds the same code
+        // points on both sides, so the comparison resumes at the code point holding the first difference.
+        // Otherwise the loop below walks the prefix and reports the invalid sequence as before.
+        // Short inputs are compared faster by the word loop alone.
+        if (equalPrefixLength >= VECTOR_UTF8_THRESHOLD) {
+            int mismatch = Arrays.mismatch(utf8Left, leftOffset, leftOffset + equalPrefixLength, utf8Right, rightOffset, rightOffset + equalPrefixLength);
+            int prefix = mismatch < 0 ? equalPrefixLength : mismatch;
+            if (prefix >= VECTOR_UTF8_THRESHOLD) {
+                for (int i = 0; i < 3 && prefix < leftLength && isContinuationByte(utf8Left[leftOffset + prefix]); i++) {
+                    prefix--;
+                }
+                if (isUtf8WithFallback(utf8Left, leftOffset, prefix)) {
+                    offset = prefix;
+                }
+            }
+        }
+
         int ascii64Limit = equalPrefixLength - Long.BYTES;
         int ascii32Limit = equalPrefixLength - Integer.BYTES;
 
@@ -1521,6 +1549,11 @@ public final class SliceUtf8
         if (replacementCodePoint.isPresent()) {
             replacementCodePointValue = replacementCodePoint.getAsInt();
             replacementCodePointLength = lengthOfCodePoint(replacementCodePointValue);
+        }
+
+        // Valid input is returned as is: validating once is much cheaper than decoding every code point
+        if (isUtf8WithFallback(utf8, utf8Offset, utf8Length)) {
+            return Slices.wrappedBuffer(utf8, utf8Offset, utf8Length);
         }
 
         int dataPosition = 0;
