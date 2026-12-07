@@ -27,10 +27,10 @@ import static jdk.incubator.vector.VectorOperators.SUSUB;
 import static jdk.incubator.vector.VectorOperators.XOR;
 
 /**
- * UTF-8 validation using the Vector API, following the lookup algorithm of
- * John Keiser and Daniel Lemire, "Validating UTF-8 In Less Than One Instruction Per Byte".
- * Kept in a separate class so that the rest of {@link SliceUtf8} works without the
- * {@code jdk.incubator.vector} module.
+ * UTF-8 validation and ASCII detection using the Vector API. UTF-8 validation follows
+ * the lookup algorithm of John Keiser and Daniel Lemire, "Validating UTF-8 In Less Than
+ * One Instruction Per Byte". Kept in a separate class so that the rest of
+ * {@link SliceUtf8} works without the {@code jdk.incubator.vector} module.
  */
 final class Utf8Vector
 {
@@ -38,6 +38,12 @@ final class Utf8Vector
     private static final VectorSpecies<Byte> SPECIES = ByteVector.SPECIES_PREFERRED.length() >= 16 ? ByteVector.SPECIES_PREFERRED : ByteVector.SPECIES_128;
     private static final int LENGTH = SPECIES.length();
     private static final int UNROLLED_LENGTH = 4 * LENGTH;
+
+    // Cap the ASCII species at 512 bits (64 bytes): on wider vectors (for example 1024-bit SVE),
+    // a gap would open between the 64-byte SPECIES_256 branch and ASCII_LENGTH.
+    private static final VectorSpecies<Byte> ASCII_SPECIES = LENGTH <= 64 ? SPECIES : ByteVector.SPECIES_512;
+    private static final int ASCII_LENGTH = ASCII_SPECIES.length();
+    private static final int ASCII_UNROLLED = 4 * ASCII_LENGTH;
 
     // Error classes. Each error is flagged when it appears in all three tables for a pair of
     // adjacent bytes, indexed by the high nibble of the first byte, the low nibble of the first
@@ -95,6 +101,74 @@ final class Utf8Vector
     private static final VectorMask<Byte>[] TAIL_MASKS = tailMasks();
 
     private Utf8Vector() {}
+
+    /**
+     * Returns whether {@code [offset, offset + length)} contains only 7-bit ASCII bytes.
+     * Callers must ensure {@code length >= 16} (the width of {@link ByteVector#SPECIES_128}).
+     * <p>
+     * Dispatches across a size ladder: two overlapping loads of the widest vector species
+     * that fits ({@code SPECIES_128}, {@code SPECIES_256}, {@link #ASCII_SPECIES}), then
+     * four overlapping loads of {@link #ASCII_SPECIES}, then two 4-vector blocks, and finally
+     * a 4-vector loop with an overlapping 4-vector tail.
+     */
+    static boolean isAscii(byte[] bytes, int offset, int length)
+    {
+        int limit = offset + length;
+        // Two overlapping loads of the widest vector that fits within length
+        if (length <= 32) {
+            ByteVector v0 = ByteVector.fromArray(ByteVector.SPECIES_128, bytes, offset);
+            ByteVector v1 = ByteVector.fromArray(ByteVector.SPECIES_128, bytes, limit - 16);
+            return !v0.or(v1).test(IS_NEGATIVE).anyTrue();
+        }
+        if (ASCII_LENGTH >= 64 && length < 64) {
+            ByteVector v0 = ByteVector.fromArray(ByteVector.SPECIES_256, bytes, offset);
+            ByteVector v1 = ByteVector.fromArray(ByteVector.SPECIES_256, bytes, limit - 32);
+            return !v0.or(v1).test(IS_NEGATIVE).anyTrue();
+        }
+        if (ASCII_LENGTH > 16 && length <= 2 * ASCII_LENGTH) {
+            ByteVector v0 = ByteVector.fromArray(ASCII_SPECIES, bytes, offset);
+            ByteVector v1 = ByteVector.fromArray(ASCII_SPECIES, bytes, limit - ASCII_LENGTH);
+            return !v0.or(v1).test(IS_NEGATIVE).anyTrue();
+        }
+        // Four overlapping loads covering (2 * ASCII_LENGTH, 4 * ASCII_LENGTH]
+        if (length <= ASCII_UNROLLED) {
+            return isAscii4Overlap(bytes, offset, limit);
+        }
+        // Two overlapping 4-vector blocks covering (4 * ASCII_LENGTH, 8 * ASCII_LENGTH]
+        if (length <= 2 * ASCII_UNROLLED) {
+            return isAscii4(bytes, offset) && isAscii4(bytes, limit - ASCII_UNROLLED);
+        }
+        return isAsciiLoop(bytes, offset, limit);
+    }
+
+    private static boolean isAscii4Overlap(byte[] bytes, int offset, int limit)
+    {
+        ByteVector v0 = ByteVector.fromArray(ASCII_SPECIES, bytes, offset);
+        ByteVector v1 = ByteVector.fromArray(ASCII_SPECIES, bytes, offset + ASCII_LENGTH);
+        ByteVector v2 = ByteVector.fromArray(ASCII_SPECIES, bytes, limit - 2 * ASCII_LENGTH);
+        ByteVector v3 = ByteVector.fromArray(ASCII_SPECIES, bytes, limit - ASCII_LENGTH);
+        return !v0.or(v1).or(v2.or(v3)).test(IS_NEGATIVE).anyTrue();
+    }
+
+    private static boolean isAscii4(byte[] bytes, int pos)
+    {
+        ByteVector v0 = ByteVector.fromArray(ASCII_SPECIES, bytes, pos);
+        ByteVector v1 = ByteVector.fromArray(ASCII_SPECIES, bytes, pos + ASCII_LENGTH);
+        ByteVector v2 = ByteVector.fromArray(ASCII_SPECIES, bytes, pos + 2 * ASCII_LENGTH);
+        ByteVector v3 = ByteVector.fromArray(ASCII_SPECIES, bytes, pos + 3 * ASCII_LENGTH);
+        return !v0.or(v1).or(v2.or(v3)).test(IS_NEGATIVE).anyTrue();
+    }
+
+    private static boolean isAsciiLoop(byte[] bytes, int pos, int limit)
+    {
+        int unrolledLimit = limit - ASCII_UNROLLED;
+        for (; pos < unrolledLimit; pos += ASCII_UNROLLED) {
+            if (!isAscii4(bytes, pos)) {
+                return false;
+            }
+        }
+        return isAscii4(bytes, unrolledLimit);
+    }
 
     static boolean isUtf8(byte[] bytes, int offset, int length)
     {

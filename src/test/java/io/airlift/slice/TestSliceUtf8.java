@@ -17,14 +17,18 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.primitives.Ints;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CharsetDecoder;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
 import static com.google.common.primitives.Bytes.concat;
@@ -37,6 +41,7 @@ import static io.airlift.slice.SliceUtf8.fromCodePoints;
 import static io.airlift.slice.SliceUtf8.getCodePointAt;
 import static io.airlift.slice.SliceUtf8.getCodePointBefore;
 import static io.airlift.slice.SliceUtf8.isAscii;
+import static io.airlift.slice.SliceUtf8.isAsciiSwar;
 import static io.airlift.slice.SliceUtf8.isUtf8;
 import static io.airlift.slice.SliceUtf8.leftTrim;
 import static io.airlift.slice.SliceUtf8.lengthOfCodePoint;
@@ -620,6 +625,138 @@ public class TestSliceUtf8
         assertThat(isAscii(utf8Slice(STRING_OO))).isFalse();
         assertThat(isAscii(utf8Slice(STRING_ASCII_CODE_POINTS))).isTrue();
         assertThat(isAscii(utf8Slice(STRING_ALL_CODE_POINTS))).isFalse();
+    }
+
+    @Test
+    public void testIsAsciiBoundaries()
+    {
+        int[] offsets = {0, 1, 7, 8, 15, 16, 31, 63};
+        int maxLength = 600;
+        byte[] buffer = new byte[maxLength + 128];
+
+        for (int offset : offsets) {
+            for (int length = 0; length <= maxLength; length++) {
+                // Fill guard bytes outside [offset, offset + length) with non-ASCII 0x80
+                Arrays.fill(buffer, (byte) 0x80);
+                for (int i = 0; i < length; i++) {
+                    buffer[offset + i] = (byte) (i & 0x7F);
+                }
+
+                assertThat(isAscii(buffer, offset, length))
+                        .as("offset=%d length=%d", offset, length)
+                        .isTrue();
+                assertThat(isAscii(wrappedBuffer(buffer, offset, length)))
+                        .as("offset=%d length=%d", offset, length)
+                        .isTrue();
+                if (length >= Long.BYTES) {
+                    assertThat(isAsciiSwar(buffer, offset, offset + length))
+                            .as("swar offset=%d length=%d", offset, length)
+                            .isTrue();
+                }
+
+                // Place a single non-ASCII byte at every position
+                for (int badPos = 0; badPos < length; badPos++) {
+                    byte saved = buffer[offset + badPos];
+                    buffer[offset + badPos] = (byte) 0x80;
+                    assertThat(isAscii(buffer, offset, length))
+                            .as("offset=%d length=%d badPos=%d", offset, length, badPos)
+                            .isFalse();
+                    if (length >= Long.BYTES) {
+                        assertThat(isAsciiSwar(buffer, offset, offset + length))
+                                .as("swar offset=%d length=%d badPos=%d", offset, length, badPos)
+                                .isFalse();
+                    }
+                    buffer[offset + badPos] = saved;
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testIsAsciiWithoutVectorModule(@TempDir Path tempDir)
+            throws Exception
+    {
+        List<String> command = List.of(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-Xms16m",
+                "-Xmx128m",
+                "-cp",
+                System.getProperty("java.class.path"),
+                IsAsciiWithoutVectorProbe.class.getName());
+
+        Path outputFile = Files.createTempFile(tempDir, "is-ascii-no-vector", ".log");
+        Process process = new ProcessBuilder(command)
+                .redirectErrorStream(true)
+                .redirectOutput(outputFile.toFile())
+                .start();
+        if (!process.waitFor(60, TimeUnit.SECONDS)) {
+            process.destroyForcibly();
+            throw new AssertionError("Child JVM timed out\n" + Files.readString(outputFile));
+        }
+        assertThat(process.exitValue())
+                .as("child JVM output:%n%s", Files.readString(outputFile))
+                .isZero();
+    }
+
+    public static final class IsAsciiWithoutVectorProbe
+    {
+        private IsAsciiWithoutVectorProbe() {}
+
+        public static void main(String[] args)
+        {
+            if (ModuleLayer.boot().findModule("jdk.incubator.vector").isPresent()) {
+                throw new AssertionError("Expected jdk.incubator.vector to be absent");
+            }
+
+            int[] offsets = {0, 1, 7, 8, 15, 16};
+            int[] lengths = IntStream.concat(
+                    IntStream.rangeClosed(0, 96),
+                    IntStream.of(127, 128, 129, 255, 256, 257, 600))
+                    .toArray();
+            byte[] buffer = new byte[600 + 64];
+
+            for (int offset : offsets) {
+                for (int length : lengths) {
+                    Arrays.fill(buffer, (byte) 0x80);
+                    for (int i = 0; i < length; i++) {
+                        buffer[offset + i] = (byte) (i & 0x7F);
+                    }
+                    if (!isAscii(buffer, offset, length)) {
+                        throw new AssertionError("Expected true for array offset=%d length=%d".formatted(offset, length));
+                    }
+                    Slice slice = wrappedBuffer(buffer, offset, length);
+                    if (!isAscii(slice)) {
+                        throw new AssertionError("Expected true for slice offset=%d length=%d".formatted(offset, length));
+                    }
+                    for (int badPos = 0; badPos < length; badPos++) {
+                        byte saved = buffer[offset + badPos];
+                        buffer[offset + badPos] = (byte) 0x80;
+                        if (isAscii(buffer, offset, length)) {
+                            throw new AssertionError("Expected false for array offset=%d length=%d badPos=%d".formatted(offset, length, badPos));
+                        }
+                        if (isAscii(slice)) {
+                            throw new AssertionError("Expected false for slice offset=%d length=%d badPos=%d".formatted(offset, length, badPos));
+                        }
+                        buffer[offset + badPos] = saved;
+                    }
+                }
+            }
+
+            // Verify ASCII fast paths that delegate to isAscii work without jdk.incubator.vector
+            Slice ascii = utf8Slice("a".repeat(128));
+            if (!reverse(ascii).equals(ascii)) {
+                throw new AssertionError("reverse failed on ASCII slice without vector module");
+            }
+            if (!fixInvalidUtf8(ascii).equals(ascii)) {
+                throw new AssertionError("fixInvalidUtf8 failed on ASCII slice without vector module");
+            }
+            if (toCodePoints(ascii).length != 128) {
+                throw new AssertionError("toCodePoints failed on ASCII slice without vector module");
+            }
+            if (codePointByteLengths(ascii).length != 128) {
+                throw new AssertionError("codePointByteLengths failed on ASCII slice without vector module");
+            }
+        }
     }
 
     @Test
