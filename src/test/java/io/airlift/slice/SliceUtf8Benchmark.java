@@ -42,6 +42,7 @@ import static io.airlift.slice.SliceUtf8.countCodePoints;
 import static io.airlift.slice.SliceUtf8.fixInvalidUtf8;
 import static io.airlift.slice.SliceUtf8.fromCodePoints;
 import static io.airlift.slice.SliceUtf8.getCodePointAt;
+import static io.airlift.slice.SliceUtf8.isAscii;
 import static io.airlift.slice.SliceUtf8.isUtf8;
 import static io.airlift.slice.SliceUtf8.leftTrim;
 import static io.airlift.slice.SliceUtf8.lengthOfCodePoint;
@@ -74,6 +75,12 @@ import static org.openjdk.jmh.annotations.Scope.Thread;
 @Measurement(iterations = 5, time = 500, timeUnit = MILLISECONDS)
 public class SliceUtf8Benchmark
 {
+    @Benchmark
+    public boolean benchmarkIsAscii(BenchmarkData data)
+    {
+        return isAscii(data.getUtf8(), data.getOffset(), data.getByteLength());
+    }
+
     @Benchmark
     public boolean benchmarkIsUtf8(BenchmarkData data)
     {

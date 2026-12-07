@@ -46,6 +46,11 @@ public final class SliceUtf8
     private static final int TOP_MASK32 = 0x8080_8080;
     private static final long TOP_MASK64 = 0x8080_8080_8080_8080L;
 
+    // isAscii backs the ASCII fast paths of reverse, fixInvalidUtf8, toCodePoints and
+    // codePointByteLengths, so fall back to SWAR instead of requiring jdk.incubator.vector
+    // (unlike isUtf8, which requires the module for slices of at least VECTOR_UTF8_THRESHOLD bytes).
+    private static final boolean HAS_VECTOR_API = ModuleLayer.boot().findModule("jdk.incubator.vector").isPresent();
+
     // Inputs at least this long are validated with the Vector API; shorter inputs use SWAR.
     // This is the smallest vector length; inputs shorter than the actual vector length also use SWAR.
     private static final int VECTOR_UTF8_THRESHOLD = 16;
@@ -96,31 +101,59 @@ public final class SliceUtf8
 
     private static boolean isAsciiRaw(byte[] utf8, int utf8Offset, int utf8Length)
     {
-        int offset = 0;
+        if (utf8Length < Long.BYTES) {
+            return isAsciiSmall(utf8, utf8Offset, utf8Length);
+        }
+        if (((long) LONG_HANDLE.get(utf8, utf8Offset) & TOP_MASK64) != 0) {
+            return false;
+        }
+        if (utf8Length <= 2 * Long.BYTES) {
+            return ((long) LONG_HANDLE.get(utf8, utf8Offset + utf8Length - Long.BYTES) & TOP_MASK64) == 0;
+        }
+        if (HAS_VECTOR_API) {
+            return Utf8Vector.isAscii(utf8, utf8Offset, utf8Length);
+        }
+        return isAsciiSwar(utf8, utf8Offset + Long.BYTES, utf8Offset + utf8Length);
+    }
 
-        // Length rounded to 8 bytes
-        int length8 = utf8Length & 0x7FFF_FFF8;
-        for (; offset < length8; offset += 8) {
-            if (((long) LONG_HANDLE.get(utf8, utf8Offset + offset) & TOP_MASK64) != 0) {
+    private static boolean isAsciiSmall(byte[] utf8, int utf8Offset, int utf8Length)
+    {
+        if (utf8Length >= Integer.BYTES) {
+            int words = (int) INT_HANDLE.get(utf8, utf8Offset)
+                    | (int) INT_HANDLE.get(utf8, utf8Offset + utf8Length - Integer.BYTES);
+            return (words & TOP_MASK32) == 0;
+        }
+        if (utf8Length >= Short.BYTES) {
+            int words = (short) SHORT_HANDLE.get(utf8, utf8Offset)
+                    | (short) SHORT_HANDLE.get(utf8, utf8Offset + utf8Length - Short.BYTES);
+            return (words & 0x8080) == 0;
+        }
+        return utf8Length == 0 || utf8[utf8Offset] >= 0;
+    }
+
+    /**
+     * Checks {@code [pos, end)} for 7-bit ASCII using 8-byte SWAR loads.
+     * Callers must ensure {@code end - pos >= Long.BYTES}.
+     */
+    static boolean isAsciiSwar(byte[] utf8, int pos, int end)
+    {
+        int limit32 = end - 4 * Long.BYTES;
+        for (; pos <= limit32; pos += 4 * Long.BYTES) {
+            long w0 = (long) LONG_HANDLE.get(utf8, pos);
+            long w1 = (long) LONG_HANDLE.get(utf8, pos + Long.BYTES);
+            long w2 = (long) LONG_HANDLE.get(utf8, pos + 2 * Long.BYTES);
+            long w3 = (long) LONG_HANDLE.get(utf8, pos + 3 * Long.BYTES);
+            if ((((w0 | w1) | (w2 | w3)) & TOP_MASK64) != 0) {
                 return false;
             }
         }
-        // Enough bytes left for 32 bits?
-        if (offset <= utf8Length - Integer.BYTES) {
-            if (((int) INT_HANDLE.get(utf8, utf8Offset + offset) & TOP_MASK32) != 0) {
-                return false;
-            }
-
-            offset += 4;
-        }
-        // Do the rest one by one
-        for (; offset < utf8Length; offset++) {
-            if ((utf8[utf8Offset + offset] & 0x80) != 0) {
+        int limit = end - Long.BYTES;
+        for (; pos < limit; pos += Long.BYTES) {
+            if (((long) LONG_HANDLE.get(utf8, pos) & TOP_MASK64) != 0) {
                 return false;
             }
         }
-
-        return true;
+        return ((long) LONG_HANDLE.get(utf8, limit) & TOP_MASK64) == 0;
     }
 
     /**
