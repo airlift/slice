@@ -1441,6 +1441,10 @@ public class TestSliceUtf8
         assertLeftTrim("hello world");
         assertLeftTrim("hello world  ");
         assertLeftTrim(EM_SPACE_SURROUNDED_BY_CONTINUATION_BYTE);
+        // bytes just outside the ASCII whitespace ranges
+        assertLeftTrim("!hello!");
+        assertLeftTrim("\u0008hello\u001B");
+        assertLeftTrim("\u000Ehello");
 
         INVALID_SEQUENCES.forEach(TestSliceUtf8::assertLeftTrim);
     }
@@ -1466,6 +1470,20 @@ public class TestSliceUtf8
     }
 
     @Test
+    public void testTrimLongAsciiWhitespaceRuns()
+    {
+        // all ten ASCII whitespace bytes: U+0009..U+000D and U+001C..U+0020
+        byte[] whitespace = new byte[] {'\t', '\n', 0x0B, 0x0C, '\r', 0x1C, 0x1D, 0x1E, 0x1F, ' '};
+        for (byte[] sequence : List.of("hello".getBytes(UTF_8), "!hello!".getBytes(UTF_8), "\u0008hello\u001B".getBytes(UTF_8), "\u000Ehello\u000E".getBytes(UTF_8))) {
+            Slice expected = wrappedBuffer(sequence);
+            Slice padded = wrappedBuffer(concat(whitespace, whitespace, sequence, whitespace, whitespace));
+            assertThat(leftTrim(padded)).isEqualTo(wrappedBuffer(concat(sequence, whitespace, whitespace)));
+            assertThat(rightTrim(padded)).isEqualTo(wrappedBuffer(concat(whitespace, whitespace, sequence)));
+            assertThat(trim(padded)).isEqualTo(expected);
+        }
+    }
+
+    @Test
     public void testRightTrim()
     {
         assertRightTrim("");
@@ -1473,6 +1491,10 @@ public class TestSliceUtf8
         assertRightTrim("hello world");
         assertRightTrim("  hello world");
         assertRightTrim(EM_SPACE_SURROUNDED_BY_CONTINUATION_BYTE);
+        // bytes just outside the ASCII whitespace ranges
+        assertRightTrim("!hello!");
+        assertRightTrim("\u0008hello\u001B");
+        assertRightTrim("hello\u000E");
 
         INVALID_SEQUENCES.forEach(TestSliceUtf8::assertRightTrim);
     }
@@ -1505,6 +1527,10 @@ public class TestSliceUtf8
         assertTrim("hello");
         assertTrim("hello world");
         assertTrim(EM_SPACE_SURROUNDED_BY_CONTINUATION_BYTE);
+        // bytes just outside the ASCII whitespace ranges
+        assertTrim("!hello!");
+        assertTrim("\u0008hello\u001B");
+        assertTrim("\u000Ehello\u0008");
 
         INVALID_SEQUENCES.forEach(TestSliceUtf8::assertTrim);
     }
