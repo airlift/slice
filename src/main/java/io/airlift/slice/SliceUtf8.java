@@ -1631,8 +1631,8 @@ public final class SliceUtf8
     {
         // Fast path for ASCII (0xxx_xxxx), which is a signed byte >= 0. Keeping this method tiny
         // (well under HotSpot's inlining limits) lets the common ASCII case inline into hot
-        // per-code-point loops; the multi-byte handling below is over the 325-byte FreqInlineSize
-        // limit, so it is split into a separate method that never blocks inlining of this one.
+        // per-code-point loops; the multi-byte handling is split into separate methods, and the
+        // large part of it (tryGetOtherMultibyteCodePointAtRaw) never blocks inlining of this one.
         byte firstByte = utf8[utf8Offset + position];
         if (firstByte >= 0) {
             return firstByte;
@@ -1641,6 +1641,56 @@ public final class SliceUtf8
     }
 
     private static int tryGetMultibyteCodePointAtRaw(byte[] utf8, int utf8Offset, int utf8Length, int position, byte firstByte)
+    {
+        // A valid sequence with four bytes left in the range is decoded from one 32 bit load. This part is
+        // small enough to be inlined into per-code-point loops; everything else, including how many
+        // bytes of an invalid sequence to skip, is left to the out of line method below.
+        if (position + 4 <= utf8Length) {
+            int codePoint = decodeValidSequence((int) INT_HANDLE.get(utf8, utf8Offset + position));
+            if (codePoint >= 0) {
+                return codePoint;
+            }
+        }
+        return tryGetOtherMultibyteCodePointAtRaw(utf8, utf8Offset, utf8Length, position, firstByte);
+    }
+
+    /**
+     * Decodes the sequence at the low end of a little endian word, or returns -1 if it is not a valid one.
+     */
+    private static int decodeValidSequence(int word)
+    {
+        int startByte = word & 0xFF;
+        if (startByte < 0xE0) {
+            // 110x_xxxx 10xx_xxxx
+            if (startByte >= 0xC0 && (word & 0xC000) == 0x8000) {
+                int codePoint = ((word & 0x1F) << 6) | ((word >>> 8) & 0x3F);
+                if (codePoint >= 0x80) {
+                    return codePoint;
+                }
+            }
+        }
+        else if (startByte < 0xF0) {
+            // 1110_xxxx 10xx_xxxx 10xx_xxxx
+            if ((word & 0xC0C000) == 0x808000) {
+                int codePoint = ((word & 0x0F) << 12) | (((word >>> 8) & 0x3F) << 6) | ((word >>> 16) & 0x3F);
+                if (codePoint >= 0x800 && (codePoint < MIN_SURROGATE || codePoint > MAX_SURROGATE)) {
+                    return codePoint;
+                }
+            }
+        }
+        else if (startByte < 0xF8) {
+            // 1111_0xxx 10xx_xxxx 10xx_xxxx 10xx_xxxx
+            if ((word & 0xC0C0C000) == 0x80808000) {
+                int codePoint = ((word & 0x07) << 18) | (((word >>> 8) & 0x3F) << 12) | (((word >>> 16) & 0x3F) << 6) | (word >>> 24 & 0x3F);
+                if (codePoint >= 0x1_0000 && codePoint < 0x11_0000) {
+                    return codePoint;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static int tryGetOtherMultibyteCodePointAtRaw(byte[] utf8, int utf8Offset, int utf8Length, int position, byte firstByte)
     {
         int length = lengthOfCodePointFromStartByteSafe(firstByte);
         if (length < 0) {
@@ -1941,6 +1991,43 @@ public final class SliceUtf8
     }
 
     private static int lengthOfCodePointSafeRaw(byte[] utf8, int utf8Offset, int utf8Length, int position)
+    {
+        // Keep the ASCII case tiny so that it inlines into per-code-point loops
+        byte startByte = utf8[utf8Offset + position];
+        if (startByte >= 0) {
+            return 1;
+        }
+        return lengthOfMultibyteCodePointSafeRaw(utf8, utf8Offset, utf8Length, position);
+    }
+
+    private static int lengthOfMultibyteCodePointSafeRaw(byte[] utf8, int utf8Offset, int utf8Length, int position)
+    {
+        // A sequence whose continuation bytes have the 10xx_xxxx pattern, with four bytes left in the range,
+        // is measured from one 32 bit load (overlong and surrogate shapes included); this part is small
+        // enough to inline too. Everything else takes the checks of the out of line method below.
+        if (position + 4 <= utf8Length) {
+            int word = (int) INT_HANDLE.get(utf8, utf8Offset + position);
+            int unsignedStartByte = word & 0xFF;
+            if (unsignedStartByte >= 0xC0) {
+                if (unsignedStartByte < 0xE0) {
+                    if ((word & 0xC000) == 0x8000) {
+                        return 2;
+                    }
+                }
+                else if (unsignedStartByte < 0xF0) {
+                    if ((word & 0xC0C000) == 0x808000) {
+                        return 3;
+                    }
+                }
+                else if (unsignedStartByte < 0xF8 && (word & 0xC0C0C000) == 0x80808000) {
+                    return 4;
+                }
+            }
+        }
+        return lengthOfCodePointSafeSlowRaw(utf8, utf8Offset, utf8Length, position);
+    }
+
+    private static int lengthOfCodePointSafeSlowRaw(byte[] utf8, int utf8Offset, int utf8Length, int position)
     {
         int length = lengthOfCodePointFromStartByteSafe(utf8[utf8Offset + position]);
         if (length < 0) {

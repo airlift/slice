@@ -26,6 +26,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Random;
@@ -640,6 +641,94 @@ public class TestSliceUtf8
         assertThat(isAscii(utf8Slice(STRING_OO))).isFalse();
         assertThat(isAscii(utf8Slice(STRING_ASCII_CODE_POINTS))).isTrue();
         assertThat(isAscii(utf8Slice(STRING_ALL_CODE_POINTS))).isFalse();
+    }
+
+    @Test
+    public void testTryGetCodePointAtMatchesStrictDecoder()
+    {
+        int[] interesting = {0x00, 0x41, 0x7F, 0x80, 0x9F, 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF, 0xE0, 0xE1, 0xED, 0xEF, 0xF0, 0xF1, 0xF4, 0xF5, 0xF8, 0xFF};
+        Random random = new Random(7);
+        int offset = 3;
+        for (int iteration = 0; iteration < 50_000; iteration++) {
+            int length = 1 + random.nextInt(8);
+            byte[] padded = new byte[offset + length + 2];
+            for (int i = 0; i < padded.length; i++) {
+                padded[i] = (byte) (random.nextInt(4) == 0 ? random.nextInt(256) : interesting[random.nextInt(interesting.length)]);
+            }
+            for (int position = 0; position < length; position++) {
+                int expected = strictCodePointAt(padded, offset + position, length - position);
+                int actual = tryGetCodePointAt(padded, offset, length, position);
+                String message = "bytes=%s position=%d".formatted(HexFormat.ofDelimiter(" ").formatHex(padded, offset, offset + length), position);
+                if (expected >= 0) {
+                    assertThat(actual).as(message).isEqualTo(expected);
+                }
+                else {
+                    assertThat(actual).as(message).isNegative();
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testTryGetCodePointAtTopOfRange()
+    {
+        // followed by more bytes, so that the sequences take the 32 bit path
+        byte[] maxCodePoint = {(byte) 0xF4, (byte) 0x8F, (byte) 0xBF, (byte) 0xBF, 'a', 'b', 'c', 'd'};
+        assertThat(tryGetCodePointAt(maxCodePoint, 0, maxCodePoint.length, 0)).isEqualTo(0x10_FFFF);
+        byte[] aboveRange = {(byte) 0xF4, (byte) 0x90, (byte) 0x80, (byte) 0x80, 'a', 'b', 'c', 'd'};
+        assertThat(tryGetCodePointAt(aboveRange, 0, aboveRange.length, 0)).isEqualTo(-4);
+    }
+
+    @Test
+    public void testLengthOfCodePointSafeMatchesReference()
+    {
+        int[] interesting = {0x00, 0x41, 0x7F, 0x80, 0x9F, 0xBF, 0xC0, 0xC2, 0xDF, 0xE0, 0xED, 0xEF, 0xF0, 0xF4, 0xF7, 0xF8, 0xFB, 0xFC, 0xFD, 0xFE, 0xFF};
+        Random random = new Random(13);
+        int offset = 2;
+        for (int iteration = 0; iteration < 50_000; iteration++) {
+            int length = 1 + random.nextInt(8);
+            byte[] padded = new byte[offset + length + 3];
+            for (int i = 0; i < padded.length; i++) {
+                padded[i] = (byte) (random.nextInt(4) == 0 ? random.nextInt(256) : interesting[random.nextInt(interesting.length)]);
+            }
+            for (int position = 0; position < length; position++) {
+                assertThat(lengthOfCodePointSafe(padded, offset, length, position))
+                        .isEqualTo(referenceLengthOfCodePointSafe(padded, offset + position, length - position));
+            }
+        }
+    }
+
+    // The length announced by the start byte if all its continuation bytes are present, otherwise the
+    // number of bytes up to the first byte that does not belong; illegal start bytes skip 1
+    private static int referenceLengthOfCodePointSafe(byte[] bytes, int start, int available)
+    {
+        int startByte = bytes[start] & 0xFF;
+        int announced = startByte < 0x80 ? 1 : startByte < 0xC0 ? -1 : startByte < 0xE0 ? 2 : startByte < 0xF0 ? 3 : startByte < 0xF8 ? 4 : startByte < 0xFC ? 5 : startByte < 0xFE ? 6 : -1;
+        if (announced < 0) {
+            return 1;
+        }
+        for (int i = 1; i < announced; i++) {
+            if (i >= available || (bytes[start + i] & 0xC0) != 0x80) {
+                return i;
+            }
+        }
+        return announced;
+    }
+
+    private static int strictCodePointAt(byte[] bytes, int start, int available)
+    {
+        for (int length = 1; length <= Math.min(4, available); length++) {
+            try {
+                String string = UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes, start, length)).toString();
+                if (string.codePointCount(0, string.length()) == 1) {
+                    return string.codePointAt(0);
+                }
+            }
+            catch (CharacterCodingException ignored) {
+                // try a longer sequence
+            }
+        }
+        return -1;
     }
 
     @Test
