@@ -27,6 +27,7 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
@@ -826,6 +827,16 @@ public class TestSliceUtf8
                 throw new AssertionError("offsetOfCodePoint end failed without vector module");
             }
         }
+    }
+
+    @Test
+    public void testCaseConversionGrowingMappingBeforeAsciiRun()
+    {
+        // these mappings take more bytes than their input, so the output has to grow before the ASCII run
+        String upper = "ɐ".repeat(8) + "abcdefghijklmnop";
+        assertThat(toUpperCase(utf8Slice(upper))).isEqualTo(utf8Slice(upper.toUpperCase(Locale.ROOT)));
+        String lower = "Ⱥ".repeat(8) + "ABCDEFGHIJKLMNOP";
+        assertThat(toLowerCase(utf8Slice(lower))).isEqualTo(utf8Slice(lower.toLowerCase(Locale.ROOT)));
     }
 
     @Test
