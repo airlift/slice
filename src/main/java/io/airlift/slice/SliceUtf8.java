@@ -825,14 +825,21 @@ public final class SliceUtf8
                     translatedPosition = position;
                 }
 
-                int translatedCodePoint = codePointTranslationMap[value];
-                int nextTranslatedPosition = translatedPosition + lengthOfCodePoint(translatedCodePoint);
-                if (nextTranslatedPosition > utf8Length) {
+                // Translate the whole run of ASCII bytes with plain stores: the lower and upper case
+                // mappings of ASCII code points are ASCII, so every byte maps to exactly one byte
+                int asciiEnd = position + 1;
+                while (asciiEnd < utf8Length && utf8[utf8Offset + asciiEnd] >= 0) {
+                    asciiEnd++;
+                }
+                int nextTranslatedPosition = translatedPosition + (asciiEnd - position);
+                if (nextTranslatedPosition > translatedUtf8.length()) {
                     translatedUtf8 = Slices.ensureSize(translatedUtf8, nextTranslatedPosition);
                 }
-
-                setCodePointAt(translatedCodePoint, translatedUtf8, translatedPosition);
-                position++;
+                byte[] output = translatedUtf8.byteArray();
+                int outputOffset = translatedUtf8.byteArrayOffset() + translatedPosition - position;
+                for (; position < asciiEnd; position++) {
+                    output[outputOffset + position] = (byte) codePointTranslationMap[utf8[utf8Offset + position]];
+                }
                 translatedPosition = nextTranslatedPosition;
                 continue;
             }
@@ -2175,7 +2182,7 @@ public final class SliceUtf8
         if (isAsciiRaw(utf8, utf8Offset, utf8Length)) {
             int[] codePoints = new int[utf8Length];
             for (int index = 0; index < utf8Length; index++) {
-                codePoints[index] = utf8[utf8Offset + index] & 0x7F;
+                codePoints[index] = utf8[utf8Offset + index];
             }
             return codePoints;
         }
@@ -2299,8 +2306,25 @@ public final class SliceUtf8
 
     private static Slice fromCodePointsRaw(int[] codePoints, int codePointsOffset, int codePointsLength)
     {
+        // Most input is ASCII: write it in one pass, and fall back to sizing the output first at the
+        // first code point that is not ASCII. Input starting with a non-ASCII code point skips the pass.
+        if (codePoints[codePointsOffset] >>> 7 == 0) {
+            byte[] ascii = new byte[codePointsLength];
+            int asciiLength = 0;
+            while (asciiLength < codePointsLength) {
+                int codePoint = codePoints[codePointsOffset + asciiLength];
+                if (codePoint >>> 7 != 0) {
+                    break;
+                }
+                ascii[asciiLength] = (byte) codePoint;
+                asciiLength++;
+            }
+            if (asciiLength == codePointsLength) {
+                return Slices.wrappedBuffer(ascii);
+            }
+        }
+
         int utf8Length = 0;
-        boolean ascii = true;
         for (int index = 0; index < codePointsLength; index++) {
             int codePoint = codePoints[codePointsOffset + index];
             int codePointLength = lengthOfCodePoint(codePoint);
@@ -2308,16 +2332,9 @@ public final class SliceUtf8
                 throw new InvalidCodePointException(codePoint);
             }
             utf8Length += codePointLength;
-            ascii = ascii && (codePointLength == 1);
         }
 
         byte[] utf8 = new byte[utf8Length];
-        if (ascii) {
-            for (int index = 0; index < codePointsLength; index++) {
-                utf8[index] = (byte) codePoints[codePointsOffset + index];
-            }
-            return Slices.wrappedBuffer(utf8);
-        }
 
         int position = 0;
         for (int index = 0; index < codePointsLength; index++) {
