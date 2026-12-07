@@ -141,6 +141,14 @@ public final class SliceUtf8
         return Utf8Vector.isUtf8(utf8.byteArray(), utf8.byteArrayOffset(), length);
     }
 
+    private static boolean isUtf8Bytes(byte[] utf8, int utf8Offset, int utf8Length)
+    {
+        if (VECTOR_API_AVAILABLE && utf8Length >= VECTOR_UTF8_THRESHOLD) {
+            return Utf8Vector.isUtf8(utf8, utf8Offset, utf8Length);
+        }
+        return isUtf8Raw(utf8, utf8Offset, utf8Length);
+    }
+
     static boolean isUtf8Raw(byte[] utf8, int utf8Offset, int utf8Length)
     {
         // Single pass over 8-byte words. Multibyte sequences that cross a word boundary are handled by
@@ -512,6 +520,22 @@ public final class SliceUtf8
     {
         int offset = 0;
         int equalPrefixLength = Math.min(leftLength, rightLength);
+
+        // Skip the common prefix found by a vectorized mismatch: when it is valid UTF-8 it holds the same code
+        // points on both sides, so the comparison resumes at the code point holding the first difference.
+        // Otherwise the loop below walks the prefix and reports the invalid sequence as before.
+        // Short inputs are compared faster by the word loop alone.
+        if (equalPrefixLength >= VECTOR_UTF8_THRESHOLD) {
+            int mismatch = Arrays.mismatch(utf8Left, leftOffset, leftOffset + equalPrefixLength, utf8Right, rightOffset, rightOffset + equalPrefixLength);
+            int prefix = mismatch < 0 ? equalPrefixLength : mismatch;
+            for (int i = 0; i < 3 && prefix > 0 && prefix < leftLength && isContinuationByte(utf8Left[leftOffset + prefix]); i++) {
+                prefix--;
+            }
+            if (prefix > 0 && isUtf8Bytes(utf8Left, leftOffset, prefix)) {
+                offset = prefix;
+            }
+        }
+
         int ascii64Limit = equalPrefixLength - Long.BYTES;
         int ascii32Limit = equalPrefixLength - Integer.BYTES;
 
@@ -1439,6 +1463,11 @@ public final class SliceUtf8
         if (replacementCodePoint.isPresent()) {
             replacementCodePointValue = replacementCodePoint.getAsInt();
             replacementCodePointLength = lengthOfCodePoint(replacementCodePointValue);
+        }
+
+        // Valid input is returned as is: validating once is much cheaper than decoding every code point
+        if (isUtf8Bytes(utf8, utf8Offset, utf8Length)) {
+            return Slices.wrappedBuffer(utf8, utf8Offset, utf8Length);
         }
 
         int dataPosition = 0;
