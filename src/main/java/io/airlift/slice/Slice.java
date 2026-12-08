@@ -58,6 +58,11 @@ public final class Slice
 
     // Do not move this field above the constants used in the empty constructor
     static final Slice EMPTY_SLICE = new Slice();
+    // Search methods fall back to SWAR when jdk.incubator.vector is absent so callers
+    // that never validate UTF-8 do not require the incubator module.
+    private static final boolean HAS_VECTOR_API = ModuleLayer.boot().findModule("jdk.incubator.vector").isPresent();
+    // Minimum byte count (or candidate positions for indexOf) handed to SliceVector (width of SPECIES_128)
+    private static final int VECTOR_SEARCH_THRESHOLD = 16;
 
     private final byte[] base;
 
@@ -1135,21 +1140,44 @@ public final class Slice
 
     private int indexOfByteUnchecked(byte b, int offset, int end)
     {
-        long pattern = repeat(b);
+        int length = end - offset;
+        if (length < SIZE_OF_LONG) {
+            for (; offset < end; offset++) {
+                if (getByteUnchecked(offset) == b) {
+                    return offset;
+                }
+            }
+            return -1;
+        }
 
-        for (; offset < end - 7; offset += 8) {
+        long pattern = repeat(b);
+        long matches = match(getLongUnchecked(offset), pattern);
+        if (matches != 0) {
+            return offset + (numberOfTrailingZeros(matches) >>> 3);
+        }
+        if (length <= VECTOR_SEARCH_THRESHOLD) {
+            int lastStart = end - SIZE_OF_LONG;
+            matches = match(getLongUnchecked(lastStart), pattern);
+            return matches != 0 ? lastStart + (numberOfTrailingZeros(matches) >>> 3) : -1;
+        }
+        if (HAS_VECTOR_API) {
+            int found = SliceVector.indexOfByte(base, baseOffset + offset, baseOffset + end, b);
+            return found < 0 ? -1 : found - baseOffset;
+        }
+        return indexOfByteSwar(pattern, offset + SIZE_OF_LONG, end);
+    }
+
+    private int indexOfByteSwar(long pattern, int offset, int end)
+    {
+        int lastStart = end - SIZE_OF_LONG;
+        for (; offset < lastStart; offset += SIZE_OF_LONG) {
             long matches = match(getLongUnchecked(offset), pattern);
             if (matches != 0) {
                 return offset + (numberOfTrailingZeros(matches) >>> 3);
             }
         }
-
-        for (; offset < end; offset++) {
-            if (getByteUnchecked(offset) == b) {
-                return offset;
-            }
-        }
-        return -1;
+        long matches = match(getLongUnchecked(lastStart), pattern);
+        return matches != 0 ? lastStart + (numberOfTrailingZeros(matches) >>> 3) : -1;
     }
 
     /**
@@ -1161,23 +1189,50 @@ public final class Slice
     {
         checkFromIndexSize(offset, 0, size);
 
+        int length = size - offset;
+        if (length < SIZE_OF_LONG) {
+            for (; offset < size; offset++) {
+                byte current = getByteUnchecked(offset);
+                if (current == first || current == second) {
+                    return offset;
+                }
+            }
+            return -1;
+        }
+
         long firstPattern = repeat(first);
         long secondPattern = repeat(second);
-        for (; offset < size - 7; offset += 8) {
+        long value = getLongUnchecked(offset);
+        long matches = match(value, firstPattern) | match(value, secondPattern);
+        if (matches != 0) {
+            return offset + (numberOfTrailingZeros(matches) >>> 3);
+        }
+        if (length <= VECTOR_SEARCH_THRESHOLD) {
+            int lastStart = size - SIZE_OF_LONG;
+            value = getLongUnchecked(lastStart);
+            matches = match(value, firstPattern) | match(value, secondPattern);
+            return matches != 0 ? lastStart + (numberOfTrailingZeros(matches) >>> 3) : -1;
+        }
+        if (HAS_VECTOR_API) {
+            int found = SliceVector.indexOfAnyByte(base, baseOffset + offset, baseOffset + size, first, second);
+            return found < 0 ? -1 : found - baseOffset;
+        }
+        return indexOfAnyByteSwar(firstPattern, secondPattern, offset + SIZE_OF_LONG);
+    }
+
+    private int indexOfAnyByteSwar(long firstPattern, long secondPattern, int offset)
+    {
+        int lastStart = size - SIZE_OF_LONG;
+        for (; offset < lastStart; offset += SIZE_OF_LONG) {
             long value = getLongUnchecked(offset);
             long matches = match(value, firstPattern) | match(value, secondPattern);
             if (matches != 0) {
                 return offset + (numberOfTrailingZeros(matches) >>> 3);
             }
         }
-
-        for (; offset < size; offset++) {
-            byte current = getByteUnchecked(offset);
-            if (current == first || current == second) {
-                return offset;
-            }
-        }
-        return -1;
+        long value = getLongUnchecked(lastStart);
+        long matches = match(value, firstPattern) | match(value, secondPattern);
+        return matches != 0 ? lastStart + (numberOfTrailingZeros(matches) >>> 3) : -1;
     }
 
     private static long repeat(byte b)
@@ -1216,12 +1271,41 @@ public final class Slice
             return -1;
         }
 
-        if (pattern.length() == 0) {
+        int patternLength = pattern.length();
+        if (patternLength == 0) {
             return offset;
         }
 
+        if (patternLength == 1) {
+            return indexOfByteUnchecked(pattern.getByteUnchecked(0), offset, size);
+        }
+
+        int lastValidIndex = size - patternLength;
+        if (offset > lastValidIndex) {
+            return -1;
+        }
+
+        if (HAS_VECTOR_API && lastValidIndex - offset + 1 >= VECTOR_SEARCH_THRESHOLD) {
+            // Check the first few positions inline so short-token callers (such as split/split_part
+            // on a multi-byte delimiter) avoid setting up a full vector block for nearby matches.
+            byte first = pattern.getByteUnchecked(0);
+            byte last = pattern.getByteUnchecked(patternLength - 1);
+            int lastDelta = patternLength - 1;
+            int inlineEnd = offset + 4;
+            for (int i = offset; i < inlineEnd; i++) {
+                if (getByteUnchecked(i) == first
+                        && getByteUnchecked(i + lastDelta) == last
+                        && (patternLength == 2 || equalsUnchecked(i + 1, pattern.base, pattern.baseOffset + 1, patternLength - 2))) {
+                    return i;
+                }
+            }
+            int vectorStart = lastValidIndex - inlineEnd + 1 >= VECTOR_SEARCH_THRESHOLD ? inlineEnd : offset;
+            int found = SliceVector.indexOf(base, baseOffset + vectorStart, baseOffset + lastValidIndex + 1, pattern.base, pattern.baseOffset, patternLength);
+            return found < 0 ? -1 : found - baseOffset;
+        }
+
         // Do we have enough characters?
-        if (pattern.length() < SIZE_OF_INT || size < SIZE_OF_LONG) {
+        if (patternLength < SIZE_OF_INT || size < SIZE_OF_LONG) {
             return indexOfBruteForce(pattern, offset);
         }
 
@@ -1234,7 +1318,6 @@ public final class Slice
         firstByteMask |= firstByteMask << 8;
         firstByteMask |= firstByteMask << 16;
 
-        int lastValidIndex = size - pattern.length();
         int index = offset;
         while (index <= lastValidIndex) {
             // Read four bytes in sequence
@@ -1264,30 +1347,58 @@ public final class Slice
 
     public int lastIndexOfByte(byte b, int fromIndex)
     {
-        if (size == 0) {
+        if (size == 0 || fromIndex < 0) {
+            return -1;
+        }
+        if (fromIndex >= size) {
+            fromIndex = size - 1;
+        }
+        int length = fromIndex + 1;
+        if (length < SIZE_OF_LONG) {
+            for (int offset = fromIndex; offset >= 0; offset--) {
+                if (getByteUnchecked(offset) == b) {
+                    return offset;
+                }
+            }
             return -1;
         }
         long pattern = repeat(b);
-        int offset = fromIndex;
+        int found = lastMatchInWord(length - SIZE_OF_LONG, b, pattern);
+        if (found >= 0) {
+            return found;
+        }
+        if (length <= VECTOR_SEARCH_THRESHOLD) {
+            return length > SIZE_OF_LONG ? lastMatchInWord(0, b, pattern) : -1;
+        }
+        if (HAS_VECTOR_API) {
+            int idx = SliceVector.lastIndexOfByte(base, baseOffset, baseOffset + length, b);
+            return idx < 0 ? -1 : idx - baseOffset;
+        }
+        return lastIndexOfByteSwar(b, pattern, fromIndex - SIZE_OF_LONG);
+    }
 
-        for (; offset >= 7; offset -= 8) {
-            long hasZero = match(getLongUnchecked(offset - 7), pattern);
-            while (hasZero != 0) {
-                int byteIndex = 7 - (numberOfLeadingZeros(hasZero) >>> 3);
-                int candidateIndex = (offset - 7) + byteIndex;
-                if (getByteUnchecked(candidateIndex) == b) {
-                    return candidateIndex;
-                }
-                hasZero &= ~(0x80L << (byteIndex * 8));
+    private int lastIndexOfByteSwar(byte b, long pattern, int offset)
+    {
+        for (; offset >= SIZE_OF_LONG - 1; offset -= SIZE_OF_LONG) {
+            int found = lastMatchInWord(offset - SIZE_OF_LONG + 1, b, pattern);
+            if (found >= 0) {
+                return found;
             }
         }
+        return lastMatchInWord(0, b, pattern);
+    }
 
-        for (; offset >= 0; offset--) {
-            if (getByteUnchecked(offset) == b) {
-                return offset;
+    private int lastMatchInWord(int wordStart, byte b, long pattern)
+    {
+        long hasZero = match(getLongUnchecked(wordStart), pattern);
+        while (hasZero != 0) {
+            int byteIndex = 7 - (numberOfLeadingZeros(hasZero) >>> 3);
+            int candidateIndex = wordStart + byteIndex;
+            if (getByteUnchecked(candidateIndex) == b) {
+                return candidateIndex;
             }
+            hasZero &= ~(0x80L << (byteIndex * 8));
         }
-
         return -1;
     }
 
