@@ -34,7 +34,7 @@
         <air.check.skip-spotbugs>true</air.check.skip-spotbugs>
         <air.check.skip-pmd>true</air.check.skip-pmd>
 
-        <!-- UTF-8 validation uses the Vector API -->
+        <!-- UTF-8 validation and Slice search use the Vector API -->
         <air.test.jvm.additional-arguments>--add-modules jdk.incubator.vector</air.test.jvm.additional-arguments>
 
         <!-- do not run tests on release -->
@@ -134,6 +134,37 @@
                                 <additionalOption>--add-modules</additionalOption>
                                 <additionalOption>jdk.incubator.vector</additionalOption>
                             </additionalOptions>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>test-slice-no-vector</id>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <argLine>@{argLine} -Xmx512m</argLine>
+                            <includes>
+                                <include>io/airlift/slice/TestSlice.java</include>
+                            </includes>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>test-slice-max-vector-16</id>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <argLine>@{argLine} -Xmx512m --add-modules jdk.incubator.vector -XX:MaxVectorSize=16</argLine>
+                            <includes>
+                                <include>io/airlift/slice/TestSlice.java</include>
+                            </includes>
                         </configuration>
                     </execution>
                 </executions>

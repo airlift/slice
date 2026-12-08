@@ -21,6 +21,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Random;
 
 import static io.airlift.slice.SizeOf.SIZE_OF_BYTE;
 import static io.airlift.slice.SizeOf.SIZE_OF_DOUBLE;
@@ -1031,6 +1032,179 @@ public class TestSlice
 
         assertThatThrownBy(() -> slice.indexOfAnyByte((byte) 'a', (byte) 'p', -1)).isInstanceOf(IndexOutOfBoundsException.class);
         assertThatThrownBy(() -> slice.indexOfAnyByte((byte) 'a', (byte) 'p', slice.length() + 1)).isInstanceOf(IndexOutOfBoundsException.class);
+    }
+
+    @Test
+    public void testSearchVectorBoundaries()
+    {
+        Random random = new Random(42);
+        byte[] alphabet = {(byte) 'a', (byte) 'b', (byte) 'c', (byte) 0x80, (byte) 0xFF};
+        byte absent = (byte) 'Z';
+        int[] offsets = {0, 1, 7, 15, 31};
+        int[] lengths = {0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 127, 128, 129, 255, 256, 257, 320, 400};
+
+        for (int offset : offsets) {
+            for (int length : lengths) {
+                byte[] buffer = new byte[offset + length + 32];
+                // Fill guard bytes with alphabet values (and absent on separate check) to catch over-reads
+                Arrays.fill(buffer, (byte) 0xFF);
+                for (int i = 0; i < length; i++) {
+                    buffer[offset + i] = alphabet[random.nextInt(alphabet.length)];
+                }
+                Slice view = Slices.wrappedBuffer(buffer, offset, length);
+
+                // Compare byte searches against brute-force at every offset / fromIndex
+                for (byte target : new byte[] {(byte) 'a', (byte) 0x80, (byte) 0xFF, absent}) {
+                    for (int pos = 0; pos <= length; pos++) {
+                        int expected = bruteForceIndexOfByte(buffer, offset, length, target, pos);
+                        assertThat(view.indexOfByte(target, pos, length - pos))
+                                .describedAs("indexOfByte target=%d offset=%d length=%d pos=%d", target & 0xFF, offset, length, pos)
+                                .isEqualTo(expected);
+                        if (pos == 0) {
+                            assertThat(view.indexOfByte(target))
+                                    .describedAs("indexOfByte(all) target=%d offset=%d length=%d", target & 0xFF, offset, length)
+                                    .isEqualTo(expected);
+                        }
+                    }
+                    for (int from = -1; from <= length + 2; from++) {
+                        int expected = bruteForceLastIndexOfByte(buffer, offset, length, target, from);
+                        assertThat(view.lastIndexOfByte(target, from))
+                                .describedAs("lastIndexOfByte target=%d offset=%d length=%d from=%d", target & 0xFF, offset, length, from)
+                                .isEqualTo(expected);
+                    }
+                }
+
+                byte[][] pairs = {{(byte) 'a', (byte) 0xFF}, {(byte) 0x80, absent}, {absent, (byte) 'c'}};
+                for (byte[] pair : pairs) {
+                    for (int pos = 0; pos <= length; pos++) {
+                        int expected = bruteForceIndexOfAnyByte(buffer, offset, length, pair[0], pair[1], pos);
+                        assertThat(view.indexOfAnyByte(pair[0], pair[1], pos))
+                                .describedAs("indexOfAnyByte first=%d second=%d offset=%d length=%d pos=%d", pair[0] & 0xFF, pair[1] & 0xFF, offset, length, pos)
+                                .isEqualTo(expected);
+                    }
+                }
+
+                // Pattern searches with nonzero-offset pattern views, multiple matches, and straddling end patterns
+                for (int patternLength : new int[] {1, 2, 3, 4, 8, 16}) {
+                    byte[] patternBacking = new byte[patternLength + 10];
+                    Arrays.fill(patternBacking, absent);
+                    int patOffset = 5;
+                    for (int i = 0; i < patternLength; i++) {
+                        patternBacking[patOffset + i] = alphabet[random.nextInt(alphabet.length)];
+                    }
+                    Slice pattern = Slices.wrappedBuffer(patternBacking, patOffset, patternLength);
+                    assertPatternMatchesBruteForce(view, buffer, offset, length, pattern, patternBacking, patOffset, patternLength, "random");
+
+                    // Plant the pattern straddling the view end (starts inside view, finishes in guard bytes)
+                    if (length >= 1 && patternLength >= 2) {
+                        byte[] straddleBuf = buffer.clone();
+                        int straddleStart = offset + length - 1;
+                        System.arraycopy(patternBacking, patOffset, straddleBuf, straddleStart, patternLength);
+                        Slice straddleView = Slices.wrappedBuffer(straddleBuf, offset, length);
+                        assertPatternMatchesBruteForce(straddleView, straddleBuf, offset, length, pattern, patternBacking, patOffset, patternLength, "straddle");
+                    }
+                }
+
+                // All-'a' data searched for "ab" and "a..b" catches a dropped last-byte filter in SliceVector.indexOf
+                byte[] uniformBuf = new byte[offset + length + 32];
+                Arrays.fill(uniformBuf, (byte) 'b');
+                Arrays.fill(uniformBuf, offset, offset + length, (byte) 'a');
+                Slice uniformView = Slices.wrappedBuffer(uniformBuf, offset, length);
+                for (Slice pat : List.of(utf8Slice("ab"), utf8Slice("aaab"), utf8Slice("aaaaaaaaaaaaaaab"))) {
+                    byte[] patBytes = pat.getBytes();
+                    assertPatternMatchesBruteForce(uniformView, uniformBuf, offset, length, pat, patBytes, 0, patBytes.length, "uniform");
+                }
+            }
+        }
+
+        // Verify lastIndexOfByte clamps fromIndex past view end instead of reading backing array after the view
+        byte[] backing = "aaaaZ".getBytes(UTF_8);
+        Slice prefix = Slices.wrappedBuffer(backing, 0, 4);
+        assertThat(prefix.lastIndexOfByte((byte) 'Z', 4)).isEqualTo(-1);
+        assertThat(prefix.lastIndexOfByte((byte) 'Z', 100)).isEqualTo(-1);
+        assertThat(prefix.lastIndexOfByte((byte) 'a', 100)).isEqualTo(3);
+    }
+
+    private static void assertPatternMatchesBruteForce(
+            Slice view,
+            byte[] buffer,
+            int offset,
+            int length,
+            Slice pattern,
+            byte[] patBuf,
+            int patOffset,
+            int patLen,
+            String kind)
+    {
+        if (length <= 70) {
+            for (int searchOffset = 0; searchOffset <= length; searchOffset++) {
+                int expected = bruteForceIndexOf(buffer, offset, length, patBuf, patOffset, patLen, searchOffset);
+                assertThat(view.indexOf(pattern, searchOffset))
+                        .describedAs("indexOf(%s) patLen=%d offset=%d length=%d searchOffset=%d", kind, patLen, offset, length, searchOffset)
+                        .isEqualTo(expected);
+            }
+            return;
+        }
+        for (int searchOffset : new int[] {0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 31, 32, 63, 64, length / 2, length - patLen, length - 1, length}) {
+            if (searchOffset < 0 || searchOffset > length) {
+                continue;
+            }
+            int expected = bruteForceIndexOf(buffer, offset, length, patBuf, patOffset, patLen, searchOffset);
+            assertThat(view.indexOf(pattern, searchOffset))
+                    .describedAs("indexOf(%s) patLen=%d offset=%d length=%d searchOffset=%d", kind, patLen, offset, length, searchOffset)
+                    .isEqualTo(expected);
+        }
+    }
+
+    private static int bruteForceIndexOfByte(byte[] buffer, int offset, int length, byte target, int pos)
+    {
+        for (int i = pos; i < length; i++) {
+            if (buffer[offset + i] == target) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int bruteForceIndexOfAnyByte(byte[] buffer, int offset, int length, byte first, byte second, int pos)
+    {
+        for (int i = pos; i < length; i++) {
+            byte b = buffer[offset + i];
+            if (b == first || b == second) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int bruteForceLastIndexOfByte(byte[] buffer, int offset, int length, byte target, int fromIndex)
+    {
+        if (length == 0 || fromIndex < 0) {
+            return -1;
+        }
+        for (int i = Math.min(fromIndex, length - 1); i >= 0; i--) {
+            if (buffer[offset + i] == target) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int bruteForceIndexOf(byte[] buffer, int offset, int length, byte[] pat, int patOffset, int patLen, int searchOffset)
+    {
+        if (length == 0 || searchOffset < 0 || searchOffset >= length) {
+            return -1;
+        }
+        if (patLen == 0) {
+            return searchOffset;
+        }
+        int last = length - patLen;
+        for (int i = searchOffset; i <= last; i++) {
+            if (Arrays.equals(buffer, offset + i, offset + i + patLen, pat, patOffset, patOffset + patLen)) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     @Test
