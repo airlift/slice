@@ -22,15 +22,16 @@ import java.util.Arrays;
 
 import static jdk.incubator.vector.VectorOperators.IS_NEGATIVE;
 import static jdk.incubator.vector.VectorOperators.LSHR;
+import static jdk.incubator.vector.VectorOperators.LT;
 import static jdk.incubator.vector.VectorOperators.NE;
 import static jdk.incubator.vector.VectorOperators.SUSUB;
 import static jdk.incubator.vector.VectorOperators.XOR;
 
 /**
- * UTF-8 validation and ASCII detection using the Vector API. UTF-8 validation follows
- * the lookup algorithm of John Keiser and Daniel Lemire, "Validating UTF-8 In Less Than
- * One Instruction Per Byte". Kept in a separate class so that the rest of
- * {@link SliceUtf8} works without the {@code jdk.incubator.vector} module.
+ * UTF-8 validation, ASCII detection, and ASCII case conversion using the Vector API.
+ * UTF-8 validation follows the lookup algorithm of John Keiser and Daniel Lemire,
+ * "Validating UTF-8 In Less Than One Instruction Per Byte". Kept in a separate class
+ * so that the rest of {@link SliceUtf8} works without the {@code jdk.incubator.vector} module.
  */
 final class Utf8Vector
 {
@@ -100,6 +101,13 @@ final class Utf8Vector
     private static final VectorShuffle<Byte>[] TAIL_SHUFFLES = tailShuffles();
     private static final VectorMask<Byte>[] TAIL_MASKS = tailMasks();
 
+    // Subtracting ('a' - Byte.MIN_VALUE) or ('A' - Byte.MIN_VALUE) wraps the 26 ASCII letters
+    // to [Byte.MIN_VALUE, Byte.MIN_VALUE + 26), so a single signed LT comparison against
+    // LETTER_LIMIT identifies all target letters in one vector instruction.
+    private static final byte LOWER_SHIFT = (byte) ('a' - Byte.MIN_VALUE);
+    private static final byte UPPER_SHIFT = (byte) ('A' - Byte.MIN_VALUE);
+    private static final byte LETTER_LIMIT = (byte) (Byte.MIN_VALUE + 26);
+
     private Utf8Vector() {}
 
     /**
@@ -168,6 +176,174 @@ final class Utf8Vector
             }
         }
         return isAscii4(bytes, unrolledLimit);
+    }
+
+    /**
+     * Returns the index relative to {@code offset} of the first non-ASCII byte or ASCII lowercase
+     * letter in {@code [offset, offset + length)}, or {@code length} if none.
+     * Callers must ensure {@code length >= 16} (the width of {@link ByteVector#SPECIES_128}).
+     */
+    static int firstAsciiUpperCaseChange(byte[] bytes, int offset, int length)
+    {
+        return firstAsciiCaseChange(bytes, offset, length, LOWER_SHIFT);
+    }
+
+    /**
+     * Returns the index relative to {@code offset} of the first non-ASCII byte or ASCII uppercase
+     * letter in {@code [offset, offset + length)}, or {@code length} if none.
+     * Callers must ensure {@code length >= 16} (the width of {@link ByteVector#SPECIES_128}).
+     */
+    static int firstAsciiLowerCaseChange(byte[] bytes, int offset, int length)
+    {
+        return firstAsciiCaseChange(bytes, offset, length, UPPER_SHIFT);
+    }
+
+    private static int firstAsciiCaseChange(byte[] bytes, int offset, int length, byte rangeShift)
+    {
+        if (length <= 32) {
+            ByteVector v0 = ByteVector.fromArray(ByteVector.SPECIES_128, bytes, offset);
+            VectorMask<Byte> m0 = asciiCaseChangeMask(v0, rangeShift);
+            if (m0.anyTrue()) {
+                return m0.firstTrue();
+            }
+            int tail = length - 16;
+            ByteVector v1 = ByteVector.fromArray(ByteVector.SPECIES_128, bytes, offset + tail);
+            VectorMask<Byte> m1 = asciiCaseChangeMask(v1, rangeShift);
+            return m1.anyTrue() ? tail + m1.firstTrue() : length;
+        }
+        if (ASCII_LENGTH >= 64 && length < 64) {
+            ByteVector v0 = ByteVector.fromArray(ByteVector.SPECIES_256, bytes, offset);
+            VectorMask<Byte> m0 = asciiCaseChangeMask(v0, rangeShift);
+            if (m0.anyTrue()) {
+                return m0.firstTrue();
+            }
+            int tail = length - 32;
+            ByteVector v1 = ByteVector.fromArray(ByteVector.SPECIES_256, bytes, offset + tail);
+            VectorMask<Byte> m1 = asciiCaseChangeMask(v1, rangeShift);
+            return m1.anyTrue() ? tail + m1.firstTrue() : length;
+        }
+        return firstAsciiCaseChangeLoop(bytes, offset, length, rangeShift);
+    }
+
+    private static int firstAsciiCaseChangeLoop(byte[] bytes, int offset, int length, byte rangeShift)
+    {
+        int pos = 0;
+        int limit = length - ASCII_LENGTH;
+        for (; pos < limit; pos += ASCII_LENGTH) {
+            ByteVector v = ByteVector.fromArray(ASCII_SPECIES, bytes, offset + pos);
+            VectorMask<Byte> m = asciiCaseChangeMask(v, rangeShift);
+            if (m.anyTrue()) {
+                return pos + m.firstTrue();
+            }
+        }
+        ByteVector v = ByteVector.fromArray(ASCII_SPECIES, bytes, offset + limit);
+        VectorMask<Byte> m = asciiCaseChangeMask(v, rangeShift);
+        return m.anyTrue() ? limit + m.firstTrue() : length;
+    }
+
+    /**
+     * Folds ASCII lowercase letters to uppercase from {@code position} up to {@code length} (or
+     * the start of the first vector containing a non-ASCII byte), returning the next unhandled index.
+     * Callers must ensure {@code length - position >= 16} (the width of {@link ByteVector#SPECIES_128}).
+     */
+    static int asciiToUpperCase(byte[] input, int inputOffset, byte[] output, int position, int length)
+    {
+        return asciiCaseFold(input, inputOffset, output, position, length, LOWER_SHIFT);
+    }
+
+    /**
+     * Folds ASCII uppercase letters to lowercase from {@code position} up to {@code length} (or
+     * the start of the first vector containing a non-ASCII byte), returning the next unhandled index.
+     * Callers must ensure {@code length - position >= 16} (the width of {@link ByteVector#SPECIES_128}).
+     */
+    static int asciiToLowerCase(byte[] input, int inputOffset, byte[] output, int position, int length)
+    {
+        return asciiCaseFold(input, inputOffset, output, position, length, UPPER_SHIFT);
+    }
+
+    private static int asciiCaseFold(byte[] input, int inputOffset, byte[] output, int pos, int length, byte rangeShift)
+    {
+        int remaining = length - pos;
+        if (remaining < ASCII_LENGTH) {
+            if (ASCII_LENGTH >= 64 && remaining >= 32) {
+                ByteVector v0 = ByteVector.fromArray(ByteVector.SPECIES_256, input, inputOffset + pos);
+                if (v0.test(IS_NEGATIVE).anyTrue()) {
+                    return pos;
+                }
+                foldAsciiCase(v0, rangeShift).intoArray(output, pos);
+                pos += 32;
+                if (pos == length) {
+                    return length;
+                }
+                int tail = length - 32;
+                ByteVector v1 = ByteVector.fromArray(ByteVector.SPECIES_256, input, inputOffset + tail);
+                if (v1.test(IS_NEGATIVE).anyTrue()) {
+                    return pos;
+                }
+                foldAsciiCase(v1, rangeShift).intoArray(output, tail);
+                return length;
+            }
+            // remaining is in [16, 32), so two overlapping 128-bit vectors cover it
+            ByteVector v0 = ByteVector.fromArray(ByteVector.SPECIES_128, input, inputOffset + pos);
+            if (v0.test(IS_NEGATIVE).anyTrue()) {
+                return pos;
+            }
+            foldAsciiCase(v0, rangeShift).intoArray(output, pos);
+            pos += 16;
+            if (pos == length) {
+                return length;
+            }
+            int tail = length - 16;
+            ByteVector v1 = ByteVector.fromArray(ByteVector.SPECIES_128, input, inputOffset + tail);
+            if (v1.test(IS_NEGATIVE).anyTrue()) {
+                return pos;
+            }
+            foldAsciiCase(v1, rangeShift).intoArray(output, tail);
+            return length;
+        }
+        return asciiCaseFoldLoop(input, inputOffset, output, pos, length, rangeShift);
+    }
+
+    private static int asciiCaseFoldLoop(byte[] input, int inputOffset, byte[] output, int pos, int length, byte rangeShift)
+    {
+        int unrolled = 2 * ASCII_LENGTH;
+        int limit2 = length - unrolled;
+        for (; pos <= limit2; pos += unrolled) {
+            ByteVector v0 = ByteVector.fromArray(ASCII_SPECIES, input, inputOffset + pos);
+            ByteVector v1 = ByteVector.fromArray(ASCII_SPECIES, input, inputOffset + pos + ASCII_LENGTH);
+            if (v0.or(v1).test(IS_NEGATIVE).anyTrue()) {
+                break;
+            }
+            foldAsciiCase(v0, rangeShift).intoArray(output, pos);
+            foldAsciiCase(v1, rangeShift).intoArray(output, pos + ASCII_LENGTH);
+        }
+        int limit = length - ASCII_LENGTH;
+        for (; pos < limit; pos += ASCII_LENGTH) {
+            ByteVector v = ByteVector.fromArray(ASCII_SPECIES, input, inputOffset + pos);
+            if (v.test(IS_NEGATIVE).anyTrue()) {
+                return pos;
+            }
+            foldAsciiCase(v, rangeShift).intoArray(output, pos);
+        }
+        if (pos < length) {
+            ByteVector v = ByteVector.fromArray(ASCII_SPECIES, input, inputOffset + limit);
+            if (v.test(IS_NEGATIVE).anyTrue()) {
+                return pos;
+            }
+            foldAsciiCase(v, rangeShift).intoArray(output, limit);
+            return length;
+        }
+        return pos;
+    }
+
+    private static VectorMask<Byte> asciiCaseChangeMask(ByteVector v, byte rangeShift)
+    {
+        return v.test(IS_NEGATIVE).or(v.sub(rangeShift).compare(LT, LETTER_LIMIT));
+    }
+
+    private static ByteVector foldAsciiCase(ByteVector v, byte rangeShift)
+    {
+        return v.lanewise(XOR, (byte) 0x20, v.sub(rangeShift).compare(LT, LETTER_LIMIT));
     }
 
     static boolean isUtf8(byte[] bytes, int offset, int length)

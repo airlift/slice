@@ -46,9 +46,10 @@ public final class SliceUtf8
     private static final int TOP_MASK32 = 0x8080_8080;
     private static final long TOP_MASK64 = 0x8080_8080_8080_8080L;
 
-    // isAscii backs the ASCII fast paths of reverse, fixInvalidUtf8, toCodePoints and
-    // codePointByteLengths, so fall back to SWAR instead of requiring jdk.incubator.vector
-    // (unlike isUtf8, which requires the module for slices of at least VECTOR_UTF8_THRESHOLD bytes).
+    // isAscii (backing reverse, fixInvalidUtf8, toCodePoints and codePointByteLengths),
+    // toUpperCase and toLowerCase fall back to scalar/SWAR paths instead of requiring
+    // jdk.incubator.vector (unlike isUtf8, which requires the module for slices of at least
+    // VECTOR_UTF8_THRESHOLD bytes).
     private static final boolean HAS_VECTOR_API = ModuleLayer.boot().findModule("jdk.incubator.vector").isPresent();
 
     // Inputs at least this long are validated with the Vector API; shorter inputs use SWAR.
@@ -849,6 +850,9 @@ public final class SliceUtf8
         byte[] output = translated.byteArray();
         System.arraycopy(utf8, utf8Offset, output, 0, position);
 
+        if (HAS_VECTOR_API && utf8Length - position >= VECTOR_UTF8_THRESHOLD) {
+            position = Utf8Vector.asciiToUpperCase(utf8, utf8Offset, output, position, utf8Length);
+        }
         // Translate 8 ASCII bytes at a time with a branch-free SWAR kernel; fall back to the full
         // code point translator as soon as a non-ASCII byte appears.
         while (position <= utf8Length - Long.BYTES) {
@@ -886,6 +890,9 @@ public final class SliceUtf8
         byte[] output = translated.byteArray();
         System.arraycopy(utf8, utf8Offset, output, 0, position);
 
+        if (HAS_VECTOR_API && utf8Length - position >= VECTOR_UTF8_THRESHOLD) {
+            position = Utf8Vector.asciiToLowerCase(utf8, utf8Offset, output, position, utf8Length);
+        }
         while (position <= utf8Length - Long.BYTES) {
             long word = (long) LONG_HANDLE.get(utf8, utf8Offset + position);
             if ((word & TOP_MASK64) != 0) {
@@ -910,6 +917,20 @@ public final class SliceUtf8
     private static int firstAsciiUpperCaseChange(byte[] utf8, int utf8Offset, int utf8Length)
     {
         int position = 0;
+        if (utf8Length >= Long.BYTES) {
+            long word = (long) LONG_HANDLE.get(utf8, utf8Offset);
+            if ((word & TOP_MASK64) != 0) {
+                return firstAsciiUpperCaseChangeTail(utf8, utf8Offset, utf8Length, 0);
+            }
+            long changed = asciiWordToUpperCase(word) ^ word;
+            if (changed != 0) {
+                return Long.numberOfTrailingZeros(changed) >>> 3;
+            }
+            if (HAS_VECTOR_API && utf8Length >= VECTOR_UTF8_THRESHOLD) {
+                return Utf8Vector.firstAsciiUpperCaseChange(utf8, utf8Offset, utf8Length);
+            }
+            position = Long.BYTES;
+        }
         while (position <= utf8Length - Long.BYTES) {
             long word = (long) LONG_HANDLE.get(utf8, utf8Offset + position);
             if ((word & TOP_MASK64) != 0) {
@@ -921,6 +942,11 @@ public final class SliceUtf8
             }
             position += Long.BYTES;
         }
+        return firstAsciiUpperCaseChangeTail(utf8, utf8Offset, utf8Length, position);
+    }
+
+    private static int firstAsciiUpperCaseChangeTail(byte[] utf8, int utf8Offset, int utf8Length, int position)
+    {
         while (position < utf8Length) {
             int value = utf8[utf8Offset + position] & 0xFF;
             if (value >= 0x80 || (value >= 'a' && value <= 'z')) {
@@ -935,6 +961,20 @@ public final class SliceUtf8
     private static int firstAsciiLowerCaseChange(byte[] utf8, int utf8Offset, int utf8Length)
     {
         int position = 0;
+        if (utf8Length >= Long.BYTES) {
+            long word = (long) LONG_HANDLE.get(utf8, utf8Offset);
+            if ((word & TOP_MASK64) != 0) {
+                return firstAsciiLowerCaseChangeTail(utf8, utf8Offset, utf8Length, 0);
+            }
+            long changed = asciiWordToLowerCase(word) ^ word;
+            if (changed != 0) {
+                return Long.numberOfTrailingZeros(changed) >>> 3;
+            }
+            if (HAS_VECTOR_API && utf8Length >= VECTOR_UTF8_THRESHOLD) {
+                return Utf8Vector.firstAsciiLowerCaseChange(utf8, utf8Offset, utf8Length);
+            }
+            position = Long.BYTES;
+        }
         while (position <= utf8Length - Long.BYTES) {
             long word = (long) LONG_HANDLE.get(utf8, utf8Offset + position);
             if ((word & TOP_MASK64) != 0) {
@@ -946,6 +986,11 @@ public final class SliceUtf8
             }
             position += Long.BYTES;
         }
+        return firstAsciiLowerCaseChangeTail(utf8, utf8Offset, utf8Length, position);
+    }
+
+    private static int firstAsciiLowerCaseChangeTail(byte[] utf8, int utf8Offset, int utf8Length, int position)
+    {
         while (position < utf8Length) {
             int value = utf8[utf8Offset + position] & 0xFF;
             if (value >= 0x80 || (value >= 'A' && value <= 'Z')) {
