@@ -28,8 +28,8 @@ import static jdk.incubator.vector.VectorOperators.SUSUB;
 import static jdk.incubator.vector.VectorOperators.XOR;
 
 /**
- * UTF-8 validation, ASCII detection, and ASCII case conversion using the Vector API.
- * UTF-8 validation follows the lookup algorithm of John Keiser and Daniel Lemire,
+ * UTF-8 validation, ASCII detection, ASCII case conversion, and code point counting using
+ * the Vector API. UTF-8 validation follows the lookup algorithm of John Keiser and Daniel Lemire,
  * "Validating UTF-8 In Less Than One Instruction Per Byte". Kept in a separate class
  * so that the rest of {@link SliceUtf8} works without the {@code jdk.incubator.vector} module.
  */
@@ -107,6 +107,9 @@ final class Utf8Vector
     private static final byte LOWER_SHIFT = (byte) ('a' - Byte.MIN_VALUE);
     private static final byte UPPER_SHIFT = (byte) ('A' - Byte.MIN_VALUE);
     private static final byte LETTER_LIMIT = (byte) (Byte.MIN_VALUE + 26);
+
+    // UTF-8 continuation bytes are 10xx_xxxx, i.e., signed byte < -64 (0xC0)
+    private static final byte CONTINUATION_LIMIT = (byte) -64;
 
     private Utf8Vector() {}
 
@@ -344,6 +347,104 @@ final class Utf8Vector
     private static ByteVector foldAsciiCase(ByteVector v, byte rangeShift)
     {
         return v.lanewise(XOR, (byte) 0x20, v.sub(rangeShift).compare(LT, LETTER_LIMIT));
+    }
+
+    /**
+     * Counts UTF-8 continuation bytes in {@code [pos, pos + length)} using {@link #ASCII_SPECIES}
+     * (4-vector unrolled loop with an ASCII skip, followed by single-vector and scalar tails).
+     */
+    static int countContinuationBytes(byte[] bytes, int pos, int length)
+    {
+        int end = pos + length;
+        int count = 0;
+        int unrolledLimit = end - ASCII_UNROLLED;
+        for (; pos <= unrolledLimit; pos += ASCII_UNROLLED) {
+            ByteVector v0 = ByteVector.fromArray(ASCII_SPECIES, bytes, pos);
+            ByteVector v1 = ByteVector.fromArray(ASCII_SPECIES, bytes, pos + ASCII_LENGTH);
+            ByteVector v2 = ByteVector.fromArray(ASCII_SPECIES, bytes, pos + 2 * ASCII_LENGTH);
+            ByteVector v3 = ByteVector.fromArray(ASCII_SPECIES, bytes, pos + 3 * ASCII_LENGTH);
+            if (v0.or(v1).or(v2.or(v3)).test(IS_NEGATIVE).anyTrue()) {
+                count += v0.compare(LT, CONTINUATION_LIMIT).trueCount()
+                        + v1.compare(LT, CONTINUATION_LIMIT).trueCount()
+                        + v2.compare(LT, CONTINUATION_LIMIT).trueCount()
+                        + v3.compare(LT, CONTINUATION_LIMIT).trueCount();
+            }
+        }
+        int singleLimit = end - ASCII_LENGTH;
+        for (; pos <= singleLimit; pos += ASCII_LENGTH) {
+            ByteVector v = ByteVector.fromArray(ASCII_SPECIES, bytes, pos);
+            if (v.test(IS_NEGATIVE).anyTrue()) {
+                count += v.compare(LT, CONTINUATION_LIMIT).trueCount();
+            }
+        }
+        return count + countContinuationBytesTail(bytes, pos, end - pos);
+    }
+
+    private static int countContinuationBytesTail(byte[] bytes, int pos, int remaining)
+    {
+        int count = 0;
+        if (ASCII_LENGTH >= 64 && remaining >= 32) {
+            count += ByteVector.fromArray(ByteVector.SPECIES_256, bytes, pos).compare(LT, CONTINUATION_LIMIT).trueCount();
+            pos += 32;
+            remaining -= 32;
+        }
+        if (ASCII_LENGTH >= 32 && remaining >= 16) {
+            count += ByteVector.fromArray(ByteVector.SPECIES_128, bytes, pos).compare(LT, CONTINUATION_LIMIT).trueCount();
+            pos += 16;
+            remaining -= 16;
+        }
+        if (remaining > 0) {
+            count += SliceUtf8.countContinuationBytesSwar(bytes, pos, remaining);
+        }
+        return count;
+    }
+
+    /**
+     * Advances {@code position} and {@code correctIndex} across complete vector blocks while
+     * {@code correctIndex} stays at least one block ahead of {@code position}. Returns the updated
+     * {@code position} in the low 32 bits and {@code correctIndex} in the high 32 bits; the caller
+     * finishes the remaining scalar scan.
+     */
+    static long advanceCodePoints(byte[] bytes, int baseOffset, int utf8Length, int position, int correctIndex)
+    {
+        int unrolledEnd = utf8Length - ASCII_UNROLLED;
+        while (position < unrolledEnd && correctIndex >= position + ASCII_UNROLLED) {
+            int p = baseOffset + position;
+            ByteVector v0 = ByteVector.fromArray(ASCII_SPECIES, bytes, p);
+            ByteVector v1 = ByteVector.fromArray(ASCII_SPECIES, bytes, p + ASCII_LENGTH);
+            ByteVector v2 = ByteVector.fromArray(ASCII_SPECIES, bytes, p + 2 * ASCII_LENGTH);
+            ByteVector v3 = ByteVector.fromArray(ASCII_SPECIES, bytes, p + 3 * ASCII_LENGTH);
+            if (v0.or(v1).or(v2.or(v3)).test(IS_NEGATIVE).anyTrue()) {
+                correctIndex += v0.compare(LT, CONTINUATION_LIMIT).trueCount()
+                        + v1.compare(LT, CONTINUATION_LIMIT).trueCount()
+                        + v2.compare(LT, CONTINUATION_LIMIT).trueCount()
+                        + v3.compare(LT, CONTINUATION_LIMIT).trueCount();
+            }
+            position += ASCII_UNROLLED;
+        }
+        // Single-vector and sub-vector tail loops are kept out-of-line so the unrolled loop stays small for C2
+        return advanceCodePointsTail(bytes, baseOffset, utf8Length, position, correctIndex);
+    }
+
+    private static long advanceCodePointsTail(byte[] bytes, int baseOffset, int utf8Length, int position, int correctIndex)
+    {
+        int singleEnd = utf8Length - ASCII_LENGTH;
+        while (position < singleEnd && correctIndex >= position + ASCII_LENGTH) {
+            ByteVector v = ByteVector.fromArray(ASCII_SPECIES, bytes, baseOffset + position);
+            if (v.test(IS_NEGATIVE).anyTrue()) {
+                correctIndex += v.compare(LT, CONTINUATION_LIMIT).trueCount();
+            }
+            position += ASCII_LENGTH;
+        }
+        if (ASCII_LENGTH >= 64 && position < utf8Length - 32 && correctIndex >= position + 32) {
+            correctIndex += ByteVector.fromArray(ByteVector.SPECIES_256, bytes, baseOffset + position).compare(LT, CONTINUATION_LIMIT).trueCount();
+            position += 32;
+        }
+        if (ASCII_LENGTH >= 32 && position < utf8Length - 16 && correctIndex >= position + 16) {
+            correctIndex += ByteVector.fromArray(ByteVector.SPECIES_128, bytes, baseOffset + position).compare(LT, CONTINUATION_LIMIT).trueCount();
+            position += 16;
+        }
+        return (position & 0xFFFF_FFFFL) | ((long) correctIndex << 32);
     }
 
     static boolean isUtf8(byte[] bytes, int offset, int length)

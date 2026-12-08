@@ -47,9 +47,9 @@ public final class SliceUtf8
     private static final long TOP_MASK64 = 0x8080_8080_8080_8080L;
 
     // isAscii (backing reverse, fixInvalidUtf8, toCodePoints and codePointByteLengths),
-    // toUpperCase and toLowerCase fall back to scalar/SWAR paths instead of requiring
-    // jdk.incubator.vector (unlike isUtf8, which requires the module for slices of at least
-    // VECTOR_UTF8_THRESHOLD bytes).
+    // toUpperCase, toLowerCase, countCodePoints and offsetOfCodePoint fall back to scalar/SWAR
+    // paths instead of requiring jdk.incubator.vector (unlike isUtf8, which requires the module
+    // for slices of at least VECTOR_UTF8_THRESHOLD bytes).
     private static final boolean HAS_VECTOR_API = ModuleLayer.boot().findModule("jdk.incubator.vector").isPresent();
 
     // Inputs at least this long enter Utf8Vector.isUtf8, which uses the Vector API (checking
@@ -342,28 +342,47 @@ public final class SliceUtf8
             return 0;
         }
 
-        int end = offset + length;
-        int continuationBytesCount = 0;
-        int lastLongStart = end - 8;
-        for (; offset <= lastLongStart; offset += 8) {
-            // Count bytes which are NOT the start of a code point
-            continuationBytesCount += countContinuationBytes((long) LONG_HANDLE.get(utf8, utf8Offset + offset));
+        int start = utf8Offset + offset;
+        int continuationBytesCount;
+        if (length < Long.BYTES) {
+            if (isAsciiSmall(utf8, start, length)) {
+                return length;
+            }
+            continuationBytesCount = countContinuationBytesSwar(utf8, start, length);
         }
-        // Enough bytes left for 32 bits?
-        if (offset <= end - 4) {
-            // Count bytes which are NOT the start of a code point
-            continuationBytesCount += countContinuationBytes((int) INT_HANDLE.get(utf8, utf8Offset + offset));
-
-            offset += 4;
+        else if (length < VECTOR_UTF8_THRESHOLD) {
+            long w = (long) LONG_HANDLE.get(utf8, start)
+                    | (long) LONG_HANDLE.get(utf8, start + length - Long.BYTES);
+            if ((w & TOP_MASK64) == 0) {
+                return length;
+            }
+            continuationBytesCount = countContinuationBytesSwar(utf8, start, length);
         }
-        // Do the rest one by one
-        for (; offset < end; offset++) {
-            // Count bytes which are NOT the start of a code point
-            continuationBytesCount += countContinuationBytes(utf8[utf8Offset + offset]);
+        else {
+            continuationBytesCount = HAS_VECTOR_API
+                    ? Utf8Vector.countContinuationBytes(utf8, start, length)
+                    : countContinuationBytesSwar(utf8, start, length);
         }
-
         verify(continuationBytesCount <= length);
         return length - continuationBytesCount;
+    }
+
+    static int countContinuationBytesSwar(byte[] utf8, int pos, int length)
+    {
+        int end = pos + length;
+        int continuationBytesCount = 0;
+        int lastLongStart = end - 8;
+        for (; pos <= lastLongStart; pos += 8) {
+            continuationBytesCount += countContinuationBytes((long) LONG_HANDLE.get(utf8, pos));
+        }
+        if (pos <= end - 4) {
+            continuationBytesCount += countContinuationBytes((int) INT_HANDLE.get(utf8, pos));
+            pos += 4;
+        }
+        for (; pos < end; pos++) {
+            continuationBytesCount += countContinuationBytes(utf8[pos]);
+        }
+        return continuationBytesCount;
     }
 
     /**
@@ -1752,6 +1771,11 @@ public final class SliceUtf8
         }
 
         int correctIndex = codePointCount + position;
+        if (HAS_VECTOR_API && codePointCount >= 16) {
+            long state = Utf8Vector.advanceCodePoints(utf8, utf8Offset, utf8Length, position, correctIndex);
+            position = (int) state;
+            correctIndex = (int) (state >>> 32);
+        }
         // Length rounded to 8 bytes
         int length8 = (utf8Length & 0x7FFF_FFF8) - 8;
         // process 8 bytes at a time
