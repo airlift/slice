@@ -756,7 +756,83 @@ public class TestSliceUtf8
             if (codePointByteLengths(ascii).length != 128) {
                 throw new AssertionError("codePointByteLengths failed on ASCII slice without vector module");
             }
+
+            // Verify toUpperCase and toLowerCase SWAR fallback paths work without jdk.incubator.vector
+            Slice upperAscii = utf8Slice("A".repeat(128));
+            if (!toUpperCase(ascii).equals(upperAscii)) {
+                throw new AssertionError("toUpperCase failed on lowercase ASCII slice without vector module");
+            }
+            if (!toUpperCase(upperAscii).equals(upperAscii)) {
+                throw new AssertionError("toUpperCase failed on uppercase ASCII slice without vector module");
+            }
+            if (!toLowerCase(upperAscii).equals(ascii)) {
+                throw new AssertionError("toLowerCase failed on uppercase ASCII slice without vector module");
+            }
+            if (!toLowerCase(ascii).equals(ascii)) {
+                throw new AssertionError("toLowerCase failed on lowercase ASCII slice without vector module");
+            }
+            Slice lateChangeUpper = utf8Slice("A".repeat(70) + "z" + "A".repeat(50));
+            if (!toUpperCase(lateChangeUpper).equals(utf8Slice("A".repeat(70) + "Z" + "A".repeat(50)))) {
+                throw new AssertionError("toUpperCase failed on late change without vector module");
+            }
+            Slice lateChangeLower = utf8Slice("a".repeat(70) + "Z" + "a".repeat(50));
+            if (!toLowerCase(lateChangeLower).equals(utf8Slice("a".repeat(70) + "z" + "a".repeat(50)))) {
+                throw new AssertionError("toLowerCase failed on late change without vector module");
+            }
+            Slice mixedCase = utf8Slice("A".repeat(40) + "öÉ" + "a".repeat(40));
+            if (!toUpperCase(mixedCase).equals(utf8Slice("A".repeat(40) + "ÖÉ" + "A".repeat(40)))) {
+                throw new AssertionError("toUpperCase failed on mixed slice without vector module");
+            }
+            if (!toLowerCase(mixedCase).equals(utf8Slice("a".repeat(40) + "öé" + "a".repeat(40)))) {
+                throw new AssertionError("toLowerCase failed on mixed slice without vector module");
+            }
         }
+    }
+
+    @Test
+    public void testAsciiCaseVectorBoundaries()
+    {
+        int[] lengths = {0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 128, 129, 256, 260};
+        String nonAscii = "öÉß";
+
+        for (int length : lengths) {
+            StringBuilder allAscii = new StringBuilder(length);
+            for (int i = 0; i < length; i++) {
+                allAscii.append((char) (i & 0x7F));
+            }
+            assertCaseChangeWithGuards(allAscii.toString());
+
+            // All-uppercase input with a single planted lowercase 'z' exercises the upper-case scan at every boundary
+            String allUpper = "A".repeat(length);
+            assertCaseChangeWithGuards(allUpper);
+            // All-lowercase input with a single planted uppercase 'Z' mirrors it for the lower-case scan
+            String allLower = "z".repeat(length);
+            assertCaseChangeWithGuards(allLower);
+
+            for (int pos : new int[] {0, 1, 7, 8, 15, 16, 31, 32, 63, 64, length / 2, length - 1}) {
+                if (pos < 0 || pos >= length) {
+                    continue;
+                }
+                assertCaseChangeWithGuards("A".repeat(pos) + "z" + "A".repeat(length - pos - 1));
+                assertCaseChangeWithGuards("z".repeat(pos) + "Z" + "z".repeat(length - pos - 1));
+            }
+
+            if (length >= 10) {
+                for (int pos : new int[] {0, 8, 16, 32, 64, length - nonAscii.length()}) {
+                    if (pos < 0 || pos + nonAscii.length() > length) {
+                        continue;
+                    }
+                    assertCaseChangeWithGuards("a".repeat(pos) + nonAscii + "a".repeat(length - pos - nonAscii.length()));
+                    assertCaseChangeWithGuards("A".repeat(pos) + nonAscii + "A".repeat(length - pos - nonAscii.length()));
+                }
+            }
+        }
+    }
+
+    private static void assertCaseChangeWithGuards(String string)
+    {
+        assertCaseChange(string);
+        assertCaseChangeAtOffset(string);
     }
 
     @Test
@@ -1156,13 +1232,17 @@ public class TestSliceUtf8
     private static void assertCaseChangeAtOffset(String string)
     {
         byte[] bytes = string.getBytes(UTF_8);
-        byte[] padded = new byte[bytes.length + 8];
-        Arrays.fill(padded, (byte) 'z');
-        System.arraycopy(bytes, 0, padded, 3, bytes.length);
-        Slice slice = wrappedBuffer(padded, 3, bytes.length);
+        byte[] expectedLower = lowerByCodePoint(string).getBytes(UTF_8);
+        byte[] expectedUpper = upperByCodePoint(string).getBytes(UTF_8);
+        for (byte guard : new byte[] {'z', 'Z'}) {
+            byte[] padded = new byte[bytes.length + 8];
+            Arrays.fill(padded, guard);
+            System.arraycopy(bytes, 0, padded, 3, bytes.length);
+            Slice slice = wrappedBuffer(padded, 3, bytes.length);
 
-        assertThat(toLowerCase(slice)).isEqualTo(wrappedBuffer(lowerByCodePoint(string).getBytes(UTF_8)));
-        assertThat(toUpperCase(slice)).isEqualTo(wrappedBuffer(upperByCodePoint(string).getBytes(UTF_8)));
+            assertThat(toLowerCase(slice)).isEqualTo(wrappedBuffer(expectedLower));
+            assertThat(toUpperCase(slice)).isEqualTo(wrappedBuffer(expectedUpper));
+        }
     }
 
     private static void assertCaseChange(String string)
