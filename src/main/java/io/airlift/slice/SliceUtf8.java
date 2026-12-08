@@ -51,8 +51,8 @@ public final class SliceUtf8
     // (unlike isUtf8, which requires the module for slices of at least VECTOR_UTF8_THRESHOLD bytes).
     private static final boolean HAS_VECTOR_API = ModuleLayer.boot().findModule("jdk.incubator.vector").isPresent();
 
-    // Inputs at least this long are validated with the Vector API; shorter inputs use SWAR.
-    // This is the smallest vector length; inputs shorter than the actual vector length also use SWAR.
+    // Inputs at least this long enter Utf8Vector.isUtf8, which uses the Vector API (checking
+    // inputs shorter than the preferred vector width for ASCII before falling back to SWAR).
     private static final int VECTOR_UTF8_THRESHOLD = 16;
 
     private static final int[] LOWER_CODE_POINTS;
@@ -174,6 +174,26 @@ public final class SliceUtf8
 
     static boolean isUtf8Raw(byte[] utf8, int utf8Offset, int utf8Length)
     {
+        if (utf8Length < Long.BYTES) {
+            long word = loadPartialWord(utf8, utf8Offset, utf8Length);
+            return (word & TOP_MASK64) == 0 || validateUtf8Word(word, 0, 0) >= 0;
+        }
+        if (utf8Length < 2 * Long.BYTES) {
+            long first = (long) LONG_HANDLE.get(utf8, utf8Offset);
+            long last = (long) LONG_HANDLE.get(utf8, utf8Offset + utf8Length - Long.BYTES);
+            if (((first | last) & TOP_MASK64) == 0) {
+                return true;
+            }
+        }
+        return isUtf8RawLoop(utf8, utf8Offset, utf8Length);
+    }
+
+    /**
+     * Validates UTF-8 in 8-byte words with an overlapping tail word.
+     * Callers must ensure {@code utf8Length >= Long.BYTES}.
+     */
+    private static boolean isUtf8RawLoop(byte[] utf8, int utf8Offset, int utf8Length)
+    {
         // Single pass over 8-byte words. Multibyte sequences that cross a word boundary are handled by
         // carrying the lanes that still expect continuation bytes over to the next word.
         int tailOffset = utf8Length & ~(Long.BYTES - 1);
@@ -195,14 +215,8 @@ public final class SliceUtf8
         if (remaining == 0) {
             return expected == 0;
         }
-        long word;
-        if (utf8Length >= Long.BYTES) {
-            // Re-read the last word and shift out the bytes that were already validated.
-            word = (long) LONG_HANDLE.get(utf8, utf8Offset + utf8Length - Long.BYTES) >>> ((Long.BYTES - remaining) * Byte.SIZE);
-        }
-        else {
-            word = loadPartialWord(utf8, utf8Offset, remaining);
-        }
+        // Re-read the last word and shift out the bytes that were already validated.
+        long word = (long) LONG_HANDLE.get(utf8, utf8Offset + utf8Length - Long.BYTES) >>> ((Long.BYTES - remaining) * Byte.SIZE);
         return ((word & TOP_MASK64) | expected) == 0 || validateUtf8Word(word, previousByte(utf8, utf8Offset, tailOffset), expected) >= 0;
     }
 

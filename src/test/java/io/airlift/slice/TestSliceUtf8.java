@@ -779,6 +779,75 @@ public class TestSliceUtf8
     }
 
     @Test
+    public void testIsUtf8VectorFastPathBoundaries()
+    {
+        int[] offsets = {0, 1, 7, 15, 31};
+        int[] targetLengths = {0, 1, 2, 4, 7, 8, 9, 12, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 128, 256, 300};
+        String[] alphabetNames = {"ascii", "latin", "cjk", "emoji", "mixed"};
+        int[][] alphabets = {
+                {'a', 'b', 'Z', '0'},
+                {'a', 0xE9, 'b', 0x00DF},
+                {0x4E2D, 0x6587, 0x6F22},
+                {0x1F600, 0x1F680, 0x1F30D},
+                {'a', 0xE9, 0x4E2D, 0x1F600},
+        };
+
+        for (int alphabetIndex = 0; alphabetIndex < alphabets.length; alphabetIndex++) {
+            String alphabetName = alphabetNames[alphabetIndex];
+            int[] alphabet = alphabets[alphabetIndex];
+            for (int targetLength : targetLengths) {
+                StringBuilder builder = new StringBuilder();
+                int idx = 0;
+                int bytesLength = 0;
+                while (true) {
+                    int codePoint = alphabet[idx++ % alphabet.length];
+                    int cpLength = lengthOfCodePoint(codePoint);
+                    if (bytesLength + cpLength > targetLength) {
+                        break;
+                    }
+                    builder.appendCodePoint(codePoint);
+                    bytesLength += cpLength;
+                }
+                // Pad the start with ASCII to hit targetLength exactly while keeping any trailing multibyte sequence intact
+                byte[] utf8 = ("a".repeat(targetLength - bytesLength) + builder).getBytes(UTF_8);
+
+                for (int offset : offsets) {
+                    byte[] buffer = new byte[offset + utf8.length + 32];
+                    // Fill guard bytes outside the slice range with invalid 0xFF
+                    Arrays.fill(buffer, INVALID_FF_BYTE);
+                    System.arraycopy(utf8, 0, buffer, offset, utf8.length);
+
+                    assertThat(isUtf8(wrappedBuffer(buffer, offset, utf8.length)))
+                            .as("alphabet=%s length=%d offset=%d", alphabetName, utf8.length, offset)
+                            .isTrue();
+
+                    for (int badPos : new int[] {0, 1, 7, 8, 15, 16, 31, 32, 63, 64, utf8.length - 1}) {
+                        if (badPos < 0 || badPos >= utf8.length) {
+                            continue;
+                        }
+                        byte saved = buffer[offset + badPos];
+                        buffer[offset + badPos] = INVALID_FF_BYTE;
+                        assertThat(isUtf8(wrappedBuffer(buffer, offset, utf8.length)))
+                                .as("alphabet=%s length=%d offset=%d badPos=%d byte=0xFF", alphabetName, utf8.length, offset, badPos)
+                                .isFalse();
+                        buffer[offset + badPos] = (byte) 0xC0;
+                        assertThat(isUtf8(wrappedBuffer(buffer, offset, utf8.length)))
+                                .as("alphabet=%s length=%d offset=%d badPos=%d byte=0xC0", alphabetName, utf8.length, offset, badPos)
+                                .isFalse();
+                        buffer[offset + badPos] = saved;
+                    }
+
+                    if (utf8.length > 1 && (utf8[utf8.length - 1] & 0xC0) == 0x80) {
+                        assertThat(isUtf8(wrappedBuffer(buffer, offset, utf8.length - 1)))
+                                .as("alphabet=%s length=%d offset=%d truncated", alphabetName, utf8.length, offset)
+                                .isFalse();
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     public void testIsUtf8Boundaries()
     {
         for (int codePoint : new int[] {0, 0x7F, 0x80, 0x7FF, 0x800, 0xD7FF, 0xE000, 0xFFFF, 0x10000, 0x10FFFF}) {

@@ -173,7 +173,7 @@ final class Utf8Vector
     static boolean isUtf8(byte[] bytes, int offset, int length)
     {
         if (length < LENGTH) {
-            return SliceUtf8.isUtf8Raw(bytes, offset, length);
+            return isUtf8Short(bytes, offset, length);
         }
 
         int limit = offset + length;
@@ -197,10 +197,15 @@ final class Utf8Vector
                     error = error.or(previousIncomplete);
                     break;
                 }
-                // Re-read the last block, then move out the bytes that were already validated and
-                // zeroes in. Padding bytes are ASCII, so a truncated sequence is reported as too short.
-                block = ByteVector.fromArray(SPECIES, bytes, limit - LENGTH)
-                        .rearrange(TAIL_SHUFFLES[remaining], TAIL_MASKS[remaining]);
+                // Re-read the last block; if the whole last vector is ASCII, the trailing bytes need no check
+                ByteVector last = ByteVector.fromArray(SPECIES, bytes, limit - LENGTH);
+                if (!last.test(IS_NEGATIVE).anyTrue()) {
+                    error = error.or(previousIncomplete);
+                    break;
+                }
+                // Move out the bytes that were already validated and zeroes in. Padding bytes are
+                // ASCII, so a truncated sequence is reported as too short.
+                block = last.rearrange(TAIL_SHUFFLES[remaining], TAIL_MASKS[remaining]);
             }
 
             if (block.test(IS_NEGATIVE).anyTrue()) {
@@ -231,6 +236,34 @@ final class Utf8Vector
             }
         }
         return !error.compare(NE, (byte) 0).anyTrue();
+    }
+
+    /**
+     * Fast ASCII check for inputs shorter than {@link #LENGTH} using two overlapping vector reads
+     * covering the whole input, falling back to SWAR validation if any non-ASCII byte is present.
+     * Callers must ensure {@code length >= ByteVector.SPECIES_128.length()} (guaranteed by
+     * {@code SliceUtf8.VECTOR_UTF8_THRESHOLD}).
+     */
+    private static boolean isUtf8Short(byte[] bytes, int offset, int length)
+    {
+        int limit = offset + length;
+        int length128 = ByteVector.SPECIES_128.length();
+        int length256 = ByteVector.SPECIES_256.length();
+        if (length <= 2 * length128) {
+            ByteVector v0 = ByteVector.fromArray(ByteVector.SPECIES_128, bytes, offset);
+            ByteVector v1 = ByteVector.fromArray(ByteVector.SPECIES_128, bytes, limit - length128);
+            if (!v0.or(v1).test(IS_NEGATIVE).anyTrue()) {
+                return true;
+            }
+        }
+        else if (LENGTH >= 2 * length256 && length < 2 * length256) {
+            ByteVector v0 = ByteVector.fromArray(ByteVector.SPECIES_256, bytes, offset);
+            ByteVector v1 = ByteVector.fromArray(ByteVector.SPECIES_256, bytes, limit - length256);
+            if (!v0.or(v1).test(IS_NEGATIVE).anyTrue()) {
+                return true;
+            }
+        }
+        return SliceUtf8.isUtf8Raw(bytes, offset, length);
     }
 
     /**
