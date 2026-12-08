@@ -786,6 +786,21 @@ public class TestSliceUtf8
             if (!toLowerCase(mixedCase).equals(utf8Slice("a".repeat(40) + "öé" + "a".repeat(40)))) {
                 throw new AssertionError("toLowerCase failed on mixed slice without vector module");
             }
+
+            // Verify countCodePoints and offsetOfCodePoint fall back to SWAR without loading Utf8Vector
+            Slice multibyte = utf8Slice("a".repeat(64) + "é".repeat(40) + "😀".repeat(32));
+            if (countCodePoints(ascii) != 128) {
+                throw new AssertionError("countCodePoints failed on ASCII slice without vector module");
+            }
+            if (countCodePoints(multibyte) != 136) {
+                throw new AssertionError("countCodePoints failed on multibyte slice without vector module");
+            }
+            if (offsetOfCodePoint(multibyte, 64, 40) != 144) {
+                throw new AssertionError("offsetOfCodePoint failed on multibyte slice without vector module");
+            }
+            if (offsetOfCodePoint(multibyte, 135) != multibyte.length() - 4) {
+                throw new AssertionError("offsetOfCodePoint end failed without vector module");
+            }
         }
     }
 
@@ -833,6 +848,92 @@ public class TestSliceUtf8
     {
         assertCaseChange(string);
         assertCaseChangeAtOffset(string);
+    }
+
+    @Test
+    public void testCountAndOffsetCodePointsVectorBoundaries()
+    {
+        int[] offsets = {0, 1, 7, 15, 31};
+        int[] targetLengths = {0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 128, 255, 256, 257, 300};
+        String[] alphabetNames = {"ascii", "latin", "cjk", "emoji", "mixed"};
+        int[][] alphabets = {
+                {'a', 'b', 'Z', '0'},
+                {'a', 0xE9, 'b', 0x00DF},
+                {0x4E2D, 0x6587, 0x6F22},
+                {0x1F600, 0x1F680, 0x1F30D},
+                {'a', 0xE9, 0x4E2D, 0x1F600},
+        };
+
+        for (int alphabetIndex = 0; alphabetIndex < alphabets.length; alphabetIndex++) {
+            String alphabetName = alphabetNames[alphabetIndex];
+            int[] alphabet = alphabets[alphabetIndex];
+            for (int targetLength : targetLengths) {
+                StringBuilder builder = new StringBuilder();
+                int idx = 0;
+                int bytesLength = 0;
+                while (true) {
+                    int codePoint = alphabet[idx++ % alphabet.length];
+                    int cpLength = lengthOfCodePoint(codePoint);
+                    if (bytesLength + cpLength > targetLength) {
+                        break;
+                    }
+                    builder.appendCodePoint(codePoint);
+                    bytesLength += cpLength;
+                }
+                while (bytesLength < targetLength) {
+                    builder.append('a');
+                    bytesLength++;
+                }
+                byte[] utf8 = builder.toString().getBytes(UTF_8);
+                int expectedCodePoints = builder.codePointCount(0, builder.length());
+
+                for (int offset : offsets) {
+                    byte[] buffer = new byte[offset + utf8.length + 32];
+                    // Fill guard bytes outside the slice range with continuation bytes (0x80)
+                    Arrays.fill(buffer, (byte) 0x80);
+                    System.arraycopy(utf8, 0, buffer, offset, utf8.length);
+
+                    assertThat(countCodePoints(buffer, offset, utf8.length))
+                            .as("alphabet=%s length=%d offset=%d", alphabetName, utf8.length, offset)
+                            .isEqualTo(expectedCodePoints);
+
+                    int pos = 0;
+                    for (int cp = 0; cp < expectedCodePoints; cp++) {
+                        assertThat(offsetOfCodePoint(buffer, offset, utf8.length, cp))
+                                .as("alphabet=%s length=%d offset=%d cp=%d", alphabetName, utf8.length, offset, cp)
+                                .isEqualTo(pos);
+                        pos += lengthOfCodePoint(buffer, offset, utf8.length, pos);
+                    }
+                    assertThat(offsetOfCodePoint(buffer, offset, utf8.length, expectedCodePoints))
+                            .as("alphabet=%s length=%d offset=%d end", alphabetName, utf8.length, offset)
+                            .isEqualTo(-1);
+                }
+            }
+        }
+
+        // Sweep a single multibyte character across an unrolled vector block to verify the ASCII skip checks every vector
+        for (int pos = 0; pos <= 300; pos++) {
+            Slice slice = utf8Slice("a".repeat(pos) + "é" + "a".repeat(512 - pos));
+            assertThat(countCodePoints(slice))
+                    .as("single multibyte at pos=%d", pos)
+                    .isEqualTo(513);
+            assertThat(offsetOfCodePoint(slice, pos))
+                    .as("offset at multibyte pos=%d", pos)
+                    .isEqualTo(pos);
+            assertThat(offsetOfCodePoint(slice, pos + 1))
+                    .as("offset after multibyte pos=%d", pos)
+                    .isEqualTo(pos + 2);
+        }
+
+        // Pin compatibility with scalar behavior on long malformed input (0xC0 is not a continuation byte)
+        byte[] malformed = new byte[65];
+        Arrays.fill(malformed, (byte) 0xC0);
+        Slice malformedSlice = wrappedBuffer(malformed);
+        assertThat(countCodePoints(malformedSlice)).isEqualTo(65);
+        assertThat(offsetOfCodePoint(malformedSlice, 16)).isEqualTo(16);
+
+        // Non-zero scan start on mixed-width text with count >= 16
+        assertThat(offsetOfCodePoint(utf8Slice("a".repeat(64) + "😀".repeat(32)), 64, 20)).isEqualTo(144);
     }
 
     @Test
