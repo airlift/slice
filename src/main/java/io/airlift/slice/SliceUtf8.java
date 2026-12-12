@@ -94,6 +94,15 @@ public final class SliceUtf8
     }
 
     /**
+     * Does the slice range contain only 7-bit ASCII characters.
+     */
+    public static boolean isAscii(Slice utf8, int offset, int length)
+    {
+        checkFromIndexSize(offset, length, utf8.length());
+        return isAscii(utf8.byteArray(), utf8.byteArrayOffset() + offset, length);
+    }
+
+    /**
      * Does the byte array range contain only 7-bit ASCII characters.
      */
     public static boolean isAscii(byte[] utf8, int offset, int length)
@@ -1616,6 +1625,17 @@ public final class SliceUtf8
     }
 
     /**
+     * Tries to get the UTF-8 encoded code point at {@code position} within a UTF-8 slice range.
+     *
+     * @return the code point or negative the number of bytes in the invalid UTF-8 sequence.
+     */
+    public static int tryGetCodePointAt(Slice utf8, int offset, int length, int position)
+    {
+        checkFromIndexSize(offset, length, utf8.length());
+        return tryGetCodePointAt(utf8.byteArray(), utf8.byteArrayOffset() + offset, length, position);
+    }
+
+    /**
      * Tries to get the UTF-8 encoded code point at {@code position} in the byte array range.
      *
      * @return the code point or negative the number of bytes in the invalid UTF-8 sequence.
@@ -1954,6 +1974,19 @@ public final class SliceUtf8
 
     /**
      * Gets the UTF-8 sequence length of the code point at {@code position}
+     * within a UTF-8 slice range.
+     * <p>
+     * Note: This method does not explicitly check for valid UTF-8, and may
+     * return incorrect results or throw an exception for invalid UTF-8.
+     */
+    public static int lengthOfCodePoint(Slice utf8, int offset, int length, int position)
+    {
+        checkFromIndexSize(offset, length, utf8.length());
+        return lengthOfCodePoint(utf8.byteArray(), utf8.byteArrayOffset() + offset, length, position);
+    }
+
+    /**
+     * Gets the UTF-8 sequence length of the code point at {@code position}
      * within a UTF-8 byte array range.
      */
     public static int lengthOfCodePoint(byte[] utf8, int offset, int length, int position)
@@ -1977,6 +2010,16 @@ public final class SliceUtf8
     public static int lengthOfCodePointSafe(Slice utf8, int position)
     {
         return lengthOfCodePointSafe(utf8.byteArray(), utf8.byteArrayOffset(), utf8.length(), position);
+    }
+
+    /**
+     * Gets the UTF-8 sequence length of the code point at {@code position}
+     * within a UTF-8 slice range. Invalid encodings are handled safely.
+     */
+    public static int lengthOfCodePointSafe(Slice utf8, int offset, int length, int position)
+    {
+        checkFromIndexSize(offset, length, utf8.length());
+        return lengthOfCodePointSafe(utf8.byteArray(), utf8.byteArrayOffset() + offset, length, position);
     }
 
     /**
@@ -2136,6 +2179,18 @@ public final class SliceUtf8
     }
 
     /**
+     * Gets the UTF-8 encoded code point at {@code position} within a UTF-8 slice range.
+     * <p>
+     * Note: This method does not explicitly check for valid UTF-8, and may
+     * return incorrect results or throw an exception for invalid UTF-8.
+     */
+    public static int getCodePointAt(Slice utf8, int offset, int length, int position)
+    {
+        checkFromIndexSize(offset, length, utf8.length());
+        return getCodePointAt(utf8.byteArray(), utf8.byteArrayOffset() + offset, length, position);
+    }
+
+    /**
      * Gets the UTF-8 encoded code point at {@code position} within a UTF-8 byte array range.
      */
     public static int getCodePointAt(byte[] utf8, int offset, int length, int position)
@@ -2198,6 +2253,18 @@ public final class SliceUtf8
     public static int getCodePointBefore(Slice utf8, int position)
     {
         return getCodePointBefore(utf8.byteArray(), utf8.byteArrayOffset(), utf8.length(), position);
+    }
+
+    /**
+     * Gets the UTF-8 encoded code point before {@code position} within a UTF-8 slice range.
+     * <p>
+     * Note: This method does not explicitly check for valid UTF-8, and may
+     * return incorrect results or throw an exception for invalid UTF-8.
+     */
+    public static int getCodePointBefore(Slice utf8, int offset, int length, int position)
+    {
+        checkFromIndexSize(offset, length, utf8.length());
+        return getCodePointBefore(utf8.byteArray(), utf8.byteArrayOffset() + offset, length, position);
     }
 
     /**

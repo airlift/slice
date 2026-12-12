@@ -1270,17 +1270,39 @@ public final class Slice
         if (size == 0 || offset >= size || offset < 0) {
             return -1;
         }
+        return indexOfUnchecked(pattern, offset, size);
+    }
 
+    /**
+     * Returns the index of the first occurrence of the target within the specified
+     * region of this slice. If the target is not found or the region is empty, -1 is
+     * returned. If the target is empty and the region is non-empty, {@code offset} is
+     * returned.
+     *
+     * @throws IndexOutOfBoundsException if the specified {@code offset} or {@code length}
+     * defines a region outside {@code [0, this.length())}
+     */
+    public int indexOf(Slice target, int offset, int length)
+    {
+        checkFromIndexSize(offset, length, size);
+        if (length == 0) {
+            return -1;
+        }
+        return indexOfUnchecked(target, offset, offset + length);
+    }
+
+    private int indexOfUnchecked(Slice pattern, int offset, int end)
+    {
         int patternLength = pattern.length();
         if (patternLength == 0) {
             return offset;
         }
 
         if (patternLength == 1) {
-            return indexOfByteUnchecked(pattern.getByteUnchecked(0), offset, size);
+            return indexOfByteUnchecked(pattern.getByteUnchecked(0), offset, end);
         }
 
-        int lastValidIndex = size - patternLength;
+        int lastValidIndex = end - patternLength;
         if (offset > lastValidIndex) {
             return -1;
         }
@@ -1305,8 +1327,8 @@ public final class Slice
         }
 
         // Do we have enough characters?
-        if (patternLength < SIZE_OF_INT || size < SIZE_OF_LONG) {
-            return indexOfBruteForce(pattern, offset);
+        if (patternLength < SIZE_OF_INT || end - offset < SIZE_OF_LONG) {
+            return indexOfBruteForce(pattern, offset, end);
         }
 
         // Using the first four bytes for faster search. We are not using eight bytes for long
@@ -1335,7 +1357,7 @@ public final class Slice
             }
 
             // Try fast match of head and the rest
-            if (value == head && equalsUnchecked(index, pattern.byteArray(), pattern.byteArrayOffset(), pattern.length())) {
+            if (value == head && equalsUnchecked(index, pattern.base, pattern.baseOffset, patternLength)) {
                 return index;
             }
 
@@ -1461,13 +1483,22 @@ public final class Slice
         if (size == 0 || offset >= size || offset < 0) {
             return -1;
         }
+        return indexOfBruteForce(pattern, offset, size);
+    }
 
-        if (pattern.length() == 0) {
+    int indexOfBruteForce(Slice pattern, int offset, int end)
+    {
+        if (offset >= end || offset < 0) {
+            return -1;
+        }
+
+        int patternLength = pattern.length();
+        if (patternLength == 0) {
             return offset;
         }
 
         byte firstByte = pattern.getByteUnchecked(0);
-        int lastValidIndex = size - pattern.length();
+        int lastValidIndex = end - patternLength;
         int index = offset;
         while (index <= lastValidIndex) {
             index = indexOfByteUnchecked(firstByte, index, lastValidIndex + 1);
@@ -1475,7 +1506,7 @@ public final class Slice
                 break;
             }
 
-            if (equalsUnchecked(index, pattern.byteArray(), pattern.byteArrayOffset(), pattern.length())) {
+            if (equalsUnchecked(index, pattern.base, pattern.baseOffset, patternLength)) {
                 return index;
             }
 

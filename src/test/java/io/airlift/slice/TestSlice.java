@@ -840,6 +840,172 @@ public class TestSlice
         assertIndexOf(utf8Slice("test"), utf8Slice("no"), -1, -1);
     }
 
+    @Test
+    public void testIndexOfInRegion()
+    {
+        // Use a non-zero baseOffset slice and non-zero baseOffset patterns throughout
+        byte[] backing = "PREFIX|this-test-is-a-test-and-also-ab-abc-test-end|SUFFIX".getBytes(UTF_8);
+        int baseOffset = "PREFIX|".length();
+        int viewLength = backing.length - baseOffset - "|SUFFIX".length();
+        Slice slice = Slices.wrappedBuffer(backing, baseOffset, viewLength);
+
+        Slice testPat = Slices.wrappedBuffer("##test##".getBytes(UTF_8), 2, 4);
+        Slice oneBytePat = Slices.wrappedBuffer("##t##".getBytes(UTF_8), 2, 1);
+        Slice twoBytePat = Slices.wrappedBuffer("##ab##".getBytes(UTF_8), 2, 2);
+        Slice threeBytePat = Slices.wrappedBuffer("##abc##".getBytes(UTF_8), 2, 3);
+
+        // Full range matches indexOf(target)
+        assertThat(slice.indexOf(testPat, 0, slice.length())).isEqualTo(5);
+        assertThat(slice.indexOf(oneBytePat, 0, slice.length())).isEqualTo(0);
+        assertThat(slice.indexOf(twoBytePat, 0, slice.length())).isEqualTo(29);
+        assertThat(slice.indexOf(threeBytePat, 0, slice.length())).isEqualTo(32);
+
+        // Match at offset and ending at offset + length
+        assertThat(slice.indexOf(testPat, 5, 4)).isEqualTo(5);
+        assertThat(slice.indexOf(testPat, 5, 10)).isEqualTo(5);
+        assertThat(slice.indexOf(testPat, 0, 9)).isEqualTo(5);
+        assertThat(slice.indexOf(testPat, 6, 13)).isEqualTo(15);
+
+        // Partial match crossing offset + length must return -1
+        assertThat(slice.indexOf(testPat, 0, 8)).isEqualTo(-1);
+        assertThat(slice.indexOf(testPat, 5, 3)).isEqualTo(-1);
+        assertThat(slice.indexOf(testPat, 6, 12)).isEqualTo(-1);
+        assertThat(slice.indexOf(twoBytePat, 25, 5)).isEqualTo(-1);
+        assertThat(slice.indexOf(threeBytePat, 30, 4)).isEqualTo(-1);
+
+        // Pattern exists before offset or after offset + length only
+        assertThat(slice.indexOf(testPat, 9, 6)).isEqualTo(-1);
+        assertThat(slice.indexOf(oneBytePat, 20, 10)).isEqualTo(-1);
+        assertThat(slice.indexOf(twoBytePat, 0, 29)).isEqualTo(-1);
+
+        // 4+ byte needle specifically exercising the SWAR 4-byte path (length >= 8 and candidates < 16)
+        byte[] swarBacking = "ZZZZxxxxxxxxtestZZZZ".getBytes(UTF_8);
+        Slice swarSlice = Slices.wrappedBuffer(swarBacking, 4, 16); // "xxxxxxxxtestZZZZ"
+        assertThat(swarSlice.indexOf(testPat, 0, 12)).isEqualTo(8);   // match ending at offset + length (9 candidates)
+        assertThat(swarSlice.indexOf(testPat, 0, 11)).isEqualTo(-1);  // partial match crossing offset + length (8 candidates)
+        assertThat(swarSlice.indexOf(testPat, 1, 11)).isEqualTo(8);   // non-zero offset, match ending at offset + length
+        assertThat(swarSlice.indexOf(testPat, 1, 10)).isEqualTo(-1);  // non-zero offset, partial match crossing end
+        assertThat(swarSlice.indexOf(testPat, 4, 12)).isEqualTo(8);   // match in middle after SWAR 4-byte skip
+
+        // Short (< 4 byte) needle in brute-force path vs vector path
+        byte[] shortBacking = "!!0123456789abcdefghij0123456789abc!!".getBytes(UTF_8);
+        Slice shortSlice = Slices.wrappedBuffer(shortBacking, 2, shortBacking.length - 4);
+        assertThat(shortSlice.indexOf(twoBytePat, 5, 10)).isEqualTo(10);  // brute force (9 candidates)
+        assertThat(shortSlice.indexOf(twoBytePat, 5, 6)).isEqualTo(-1);   // partial match crossing end
+        assertThat(shortSlice.indexOf(threeBytePat, 0, 33)).isEqualTo(10); // vector path (31 candidates)
+        assertThat(shortSlice.indexOf(threeBytePat, 11, 22)).isEqualTo(30); // vector path, match ending at offset + length
+        assertThat(shortSlice.indexOf(threeBytePat, 11, 21)).isEqualTo(-1); // vector path, partial match crossing end
+
+        // Long ranges triggering SliceVector.indexOf (including inline check, 16..19 candidates, and 64+ candidates)
+        byte[] longBacking = new byte[300];
+        Arrays.fill(longBacking, (byte) 'a');
+        Slice longNeedle = Slices.wrappedBuffer("##aaab##".getBytes(UTF_8), 2, 4);
+        int needlePos = 150;
+        longBacking[needlePos + 3] = (byte) 'b'; // "aaab" at backing[150..154)
+        Slice longSlice = Slices.wrappedBuffer(longBacking, 10, 260); // needle is at index 140..144 in longSlice
+        // Inline match positions (offset .. offset + 3) when candidates >= 16
+        assertThat(longSlice.indexOf(longNeedle, 140, 40)).isEqualTo(140);
+        assertThat(longSlice.indexOf(longNeedle, 137, 40)).isEqualTo(140);
+        // First vector position (offset + 4) when candidates >= 20
+        assertThat(longSlice.indexOf(longNeedle, 136, 40)).isEqualTo(140);
+        // 16..19 candidates (vectorStart == offset)
+        assertThat(longSlice.indexOf(longNeedle, 125, 19)).isEqualTo(140); // 16 candidates, match at lastValidIndex
+        assertThat(longSlice.indexOf(longNeedle, 125, 18)).isEqualTo(-1);  // partial match crossing end
+        assertThat(longSlice.indexOf(longNeedle, 122, 22)).isEqualTo(140); // 19 candidates, match at lastValidIndex
+        assertThat(longSlice.indexOf(longNeedle, 122, 21)).isEqualTo(-1);  // partial match crossing end
+        // Long range with match far into vector loop and ending exactly at offset + length
+        assertThat(longSlice.indexOf(longNeedle, 5, 139)).isEqualTo(140);
+        assertThat(longSlice.indexOf(longNeedle, 5, 138)).isEqualTo(-1);
+        // 1-byte needle in long range (SliceVector.indexOfByte)
+        Slice singleB = Slices.wrappedBuffer("##b##".getBytes(UTF_8), 2, 1);
+        assertThat(longSlice.indexOf(singleB, 5, 139)).isEqualTo(143);
+        assertThat(longSlice.indexOf(singleB, 5, 138)).isEqualTo(-1);
+
+        // Empty target and empty range semantics (consistent with indexOf(Slice, int) and slice(offset, length).indexOf(target))
+        assertThat(slice.indexOf(EMPTY_SLICE, 0, slice.length())).isEqualTo(0);
+        assertThat(slice.indexOf(EMPTY_SLICE, 7, 5)).isEqualTo(7);
+        assertThat(slice.indexOf(EMPTY_SLICE, 0, 0)).isEqualTo(-1);
+        assertThat(slice.indexOf(EMPTY_SLICE, 7, 0)).isEqualTo(-1);
+        assertThat(slice.indexOf(EMPTY_SLICE, slice.length(), 0)).isEqualTo(-1);
+        assertThat(EMPTY_SLICE.indexOf(EMPTY_SLICE, 0, 0)).isEqualTo(-1);
+        assertThat(EMPTY_SLICE.indexOf(testPat, 0, 0)).isEqualTo(-1);
+        assertThat(slice.indexOf(testPat, 0, 0)).isEqualTo(-1);
+        assertThat(slice.indexOf(testPat, slice.length(), 0)).isEqualTo(-1);
+
+        // target.length() > length (even though target fits in the rest of slice)
+        assertThat(slice.indexOf(testPat, 5, 2)).isEqualTo(-1);
+        assertThat(slice.indexOf(testPat, 5, 3)).isEqualTo(-1);
+
+        // Invalid offset/length throw IndexOutOfBoundsException
+        assertThatThrownBy(() -> slice.indexOf(testPat, -1, 4)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> slice.indexOf(testPat, 0, -1)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> slice.indexOf(testPat, 1, slice.length())).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> slice.indexOf(testPat, slice.length() + 1, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> slice.indexOf(testPat, Integer.MAX_VALUE, 1)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> EMPTY_SLICE.indexOf(EMPTY_SLICE, 0, 1)).isInstanceOf(IndexOutOfBoundsException.class);
+    }
+
+    @Test
+    public void testIndexOfInRegionBoundaries()
+    {
+        Random random = new Random(123);
+        byte[] alphabet = {(byte) 'a', (byte) 'b', (byte) 'c', (byte) 0x80, (byte) 0xFF};
+        byte absent = (byte) 'Z';
+        int[] baseOffsets = {0, 3, 15};
+        int[] rangeLengths = {0, 1, 2, 3, 4, 7, 8, 9, 12, 15, 16, 17, 19, 20, 23, 31, 32, 33, 63, 64, 65, 130};
+        int[] patternLengths = {0, 1, 2, 3, 4, 5, 8, 16};
+
+        for (int baseOffset : baseOffsets) {
+            byte[] backing = new byte[baseOffset + 200];
+            Arrays.fill(backing, (byte) 0xFF);
+            for (int i = 0; i < 180; i++) {
+                backing[baseOffset + i] = alphabet[random.nextInt(alphabet.length)];
+            }
+            Slice view = Slices.wrappedBuffer(backing, baseOffset, 180);
+
+            for (int rangeOffset : new int[] {0, 1, 5, 17}) {
+                for (int rangeLength : rangeLengths) {
+                    if (rangeOffset + rangeLength > view.length()) {
+                        continue;
+                    }
+                    for (int patLen : patternLengths) {
+                        byte[] patBacking = new byte[patLen + 6];
+                        Arrays.fill(patBacking, absent);
+                        int patOffset = 3;
+                        for (int i = 0; i < patLen; i++) {
+                            patBacking[patOffset + i] = alphabet[random.nextInt(alphabet.length)];
+                        }
+                        Slice pattern = Slices.wrappedBuffer(patBacking, patOffset, patLen);
+
+                        int subResult = view.slice(rangeOffset, rangeLength).indexOf(pattern);
+                        int expected = subResult < 0 ? -1 : rangeOffset + subResult;
+                        assertThat(view.indexOf(pattern, rangeOffset, rangeLength))
+                                .describedAs("indexOf range baseOffset=%d rangeOffset=%d rangeLength=%d patLen=%d", baseOffset, rangeOffset, rangeLength, patLen)
+                                .isEqualTo(expected);
+                        assertThat(view.indexOfBruteForce(pattern, rangeOffset, rangeOffset + rangeLength))
+                                .describedAs("indexOfBruteForce range baseOffset=%d rangeOffset=%d rangeLength=%d patLen=%d", baseOffset, rangeOffset, rangeLength, patLen)
+                                .isEqualTo(expected);
+
+                        // Plant a match straddling rangeOffset + rangeLength
+                        if (rangeLength >= 1 && patLen >= 2 && rangeOffset + rangeLength - 1 + patLen <= view.length()) {
+                            byte[] straddleBacking = backing.clone();
+                            System.arraycopy(patBacking, patOffset, straddleBacking, baseOffset + rangeOffset + rangeLength - 1, patLen);
+                            Slice straddleView = Slices.wrappedBuffer(straddleBacking, baseOffset, 180);
+                            int straddleSub = straddleView.slice(rangeOffset, rangeLength).indexOf(pattern);
+                            int straddleExpected = straddleSub < 0 ? -1 : rangeOffset + straddleSub;
+                            assertThat(straddleView.indexOf(pattern, rangeOffset, rangeLength))
+                                    .describedAs("indexOf straddle baseOffset=%d rangeOffset=%d rangeLength=%d patLen=%d", baseOffset, rangeOffset, rangeLength, patLen)
+                                    .isEqualTo(straddleExpected);
+                            assertThat(straddleView.indexOfBruteForce(pattern, rangeOffset, rangeOffset + rangeLength))
+                                    .describedAs("indexOfBruteForce straddle baseOffset=%d rangeOffset=%d rangeLength=%d patLen=%d", baseOffset, rangeOffset, rangeLength, patLen)
+                                    .isEqualTo(straddleExpected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     public static void assertIndexOf(Slice data, Slice pattern, int offset, int expected)
     {
         assertThat(data.indexOf(pattern, offset)).isEqualTo(expected);
