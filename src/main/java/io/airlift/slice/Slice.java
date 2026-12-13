@@ -1251,18 +1251,19 @@ public final class Slice
     }
 
     /**
-     * Returns the index of the first occurrence of the pattern with this slice.
-     * If the pattern is not found -1 is returned. If patten is empty, zero is
-     * returned.
+     * Returns the index of the first occurrence of the pattern within this slice.
+     * If the pattern is not found -1 is returned. If the pattern is empty and this
+     * slice is non-empty, zero is returned.
      */
-    public int indexOf(Slice slice)
+    public int indexOf(Slice pattern)
     {
-        return indexOf(slice, 0);
+        return indexOf(pattern, 0);
     }
 
     /**
-     * Returns the index of the first occurrence of the pattern with this slice.
-     * If the pattern is not found -1 is returned. If patten is empty, the offset
+     * Returns the index of the first occurrence of the pattern within this slice.
+     * If the pattern is not found -1 is returned. If the pattern is empty and
+     * {@code offset} is non-negative and less than {@code length()}, {@code offset}
      * is returned.
      */
     public int indexOf(Slice pattern, int offset)
@@ -1274,21 +1275,21 @@ public final class Slice
     }
 
     /**
-     * Returns the index of the first occurrence of the target within the specified
-     * region of this slice. If the target is not found or the region is empty, -1 is
-     * returned. If the target is empty and the region is non-empty, {@code offset} is
-     * returned.
+     * Returns the index of the first occurrence of the pattern within the specified
+     * region of this slice. The returned index is absolute, not relative to {@code offset}.
+     * If the pattern is not found or the region is empty, -1 is returned. If the pattern
+     * is empty and the region is non-empty, {@code offset} is returned.
      *
-     * @throws IndexOutOfBoundsException if the specified {@code offset} or {@code length}
-     * defines a region outside {@code [0, this.length())}
+     * @throws IndexOutOfBoundsException if {@code offset} or {@code length} is negative,
+     * or {@code offset + length} is greater than {@code length()}
      */
-    public int indexOf(Slice target, int offset, int length)
+    public int indexOf(Slice pattern, int offset, int length)
     {
         checkFromIndexSize(offset, length, size);
         if (length == 0) {
             return -1;
         }
-        return indexOfUnchecked(target, offset, offset + length);
+        return indexOfUnchecked(pattern, offset, offset + length);
     }
 
     private int indexOfUnchecked(Slice pattern, int offset, int end)
@@ -1476,14 +1477,6 @@ public final class Slice
         }
 
         return -1;
-    }
-
-    int indexOfBruteForce(Slice pattern, int offset)
-    {
-        if (size == 0 || offset >= size || offset < 0) {
-            return -1;
-        }
-        return indexOfBruteForce(pattern, offset, size);
     }
 
     int indexOfBruteForce(Slice pattern, int offset, int end)
