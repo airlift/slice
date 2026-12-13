@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntSupplier;
 import java.util.stream.IntStream;
 
 import static com.google.common.primitives.Bytes.concat;
@@ -1870,173 +1871,77 @@ public class TestSliceUtf8
     @Test
     public void testSliceRangeCodePointOverloads()
     {
-        // Multi-byte UTF-8 sequences at range boundaries inside a non-zero baseOffset Slice:
-        // "é" (2B) + "A" (1B) + "€" (3B) + "😀" (4B) surrounded by outer guard bytes and inner prefix/suffix
+        // Non-zero baseOffset view with valid multi-byte UTF-8 immediately before and after the slice
         byte[] payload = "éA€😀".getBytes(UTF_8); // lengths: 2, 1, 3, 4 (total 10 bytes)
-        byte[] backing = concat(
-                "OUTER".getBytes(UTF_8),
-                "€".getBytes(UTF_8), // sits right before range offset
-                payload,
-                "😀".getBytes(UTF_8), // sits right after range end
-                "TAIL".getBytes(UTF_8));
-        int baseOffset = "OUTER".length();
-        int viewLength = backing.length - baseOffset - "TAIL".length();
-        Slice view = wrappedBuffer(backing, baseOffset, viewLength);
+        byte[] prefix = "€".getBytes(UTF_8);
+        byte[] suffix = "😀".getBytes(UTF_8);
+        Slice view = wrappedBuffer(concat(prefix, payload, suffix), prefix.length, payload.length);
 
-        int offset = "€".getBytes(UTF_8).length; // 3
-        int length = payload.length; // 10
-        Slice expectedSubSlice = view.slice(offset, length);
-
-        // Forward and backward traversal across all 1-, 2-, 3-, and 4-byte code points
-        int[] expectedCodePoints = {'é', 'A', '€', 0x1F600};
-        int[] expectedLengths = {2, 1, 3, 4};
-        int pos = 0;
-        for (int i = 0; i < expectedCodePoints.length; i++) {
-            int cp = expectedCodePoints[i];
-            int cpLen = expectedLengths[i];
-            assertThat(getCodePointAt(view, offset, length, pos)).isEqualTo(cp);
-            assertThat(tryGetCodePointAt(view, offset, length, pos)).isEqualTo(cp);
-            assertThat(lengthOfCodePoint(view, offset, length, pos)).isEqualTo(cpLen);
-            assertThat(lengthOfCodePointSafe(view, offset, length, pos)).isEqualTo(cpLen);
-            assertThat(getCodePointBefore(view, offset, length, pos + cpLen)).isEqualTo(cp);
-
-            assertThat(getCodePointAt(view, offset, length, pos)).isEqualTo(getCodePointAt(expectedSubSlice, pos));
-            assertThat(tryGetCodePointAt(view, offset, length, pos)).isEqualTo(tryGetCodePointAt(expectedSubSlice, pos));
-            assertThat(lengthOfCodePoint(view, offset, length, pos)).isEqualTo(lengthOfCodePoint(expectedSubSlice, pos));
-            assertThat(lengthOfCodePointSafe(view, offset, length, pos)).isEqualTo(lengthOfCodePointSafe(expectedSubSlice, pos));
-            assertThat(getCodePointBefore(view, offset, length, pos + cpLen)).isEqualTo(getCodePointBefore(expectedSubSlice, pos + cpLen));
-            pos += cpLen;
-        }
-        assertThat(pos).isEqualTo(length);
-
-        // Valid multi-byte sequences truncated by offset + length (remaining bytes still exist in view)
-        // 2-byte 'é' at [offset, offset + 2), truncated to length 1
-        assertThatThrownBy(() -> getCodePointAt(view, offset, 1, 0))
-                .isInstanceOf(InvalidUtf8Exception.class)
-                .hasMessage("UTF-8 sequence truncated");
-        assertThat(tryGetCodePointAt(view, offset, 1, 0)).isEqualTo(-1);
-        assertThat(lengthOfCodePointSafe(view, offset, 1, 0)).isEqualTo(1);
-        assertThat(lengthOfCodePoint(view, offset, 1, 0)).isEqualTo(2);
-
-        // 3-byte '€' at [offset + 3, offset + 6), truncated to 1 or 2 bytes
-        assertThatThrownBy(() -> getCodePointAt(view, offset, 4, 3))
-                .isInstanceOf(InvalidUtf8Exception.class)
-                .hasMessage("UTF-8 sequence truncated");
-        assertThatThrownBy(() -> getCodePointAt(view, offset, 5, 3))
-                .isInstanceOf(InvalidUtf8Exception.class)
-                .hasMessage("UTF-8 sequence truncated");
-        assertThatThrownBy(() -> getCodePointBefore(view, offset, 5, 5))
-                .isInstanceOf(InvalidUtf8Exception.class)
-                .hasMessage("UTF-8 sequence truncated");
-        assertThat(tryGetCodePointAt(view, offset, 4, 3)).isEqualTo(-1);
-        assertThat(tryGetCodePointAt(view, offset, 5, 3)).isEqualTo(-2);
-        assertThat(lengthOfCodePointSafe(view, offset, 4, 3)).isEqualTo(1);
-        assertThat(lengthOfCodePointSafe(view, offset, 5, 3)).isEqualTo(2);
-
-        // 4-byte '😀' at [offset + 6, offset + 10), truncated to 1, 2, or 3 bytes
-        for (int kept = 1; kept <= 3; kept++) {
-            int truncLen = 6 + kept;
-            assertThatThrownBy(() -> getCodePointAt(view, offset, truncLen, 6))
-                    .isInstanceOf(InvalidUtf8Exception.class)
-                    .hasMessage("UTF-8 sequence truncated");
-            assertThat(tryGetCodePointAt(view, offset, truncLen, 6)).isEqualTo(-kept);
-            assertThat(lengthOfCodePointSafe(view, offset, truncLen, 6)).isEqualTo(kept);
-            if (kept >= 2) {
-                assertThatThrownBy(() -> getCodePointBefore(view, offset, truncLen, truncLen))
-                        .isInstanceOf(InvalidUtf8Exception.class)
-                        .hasMessage("UTF-8 sequence truncated");
+        for (int offset = 0; offset <= view.length(); offset++) {
+            for (int length = 0; length <= view.length() - offset; length++) {
+                Slice expected = view.slice(offset, length);
+                int rangeOffset = offset;
+                int rangeLength = length;
+                for (int position = -1; position <= length + 1; position++) {
+                    int pos = position;
+                    assertSameResultOrException(
+                            () -> getCodePointAt(view, rangeOffset, rangeLength, pos),
+                            () -> getCodePointAt(expected, pos));
+                    assertSameResultOrException(
+                            () -> getCodePointBefore(view, rangeOffset, rangeLength, pos),
+                            () -> getCodePointBefore(expected, pos));
+                    assertSameResultOrException(
+                            () -> tryGetCodePointAt(view, rangeOffset, rangeLength, pos),
+                            () -> tryGetCodePointAt(expected, pos));
+                    assertSameResultOrException(
+                            () -> lengthOfCodePoint(view, rangeOffset, rangeLength, pos),
+                            () -> lengthOfCodePoint(expected, pos));
+                    assertSameResultOrException(
+                            () -> lengthOfCodePointSafe(view, rangeOffset, rangeLength, pos),
+                            () -> lengthOfCodePointSafe(expected, pos));
+                }
             }
         }
 
-        // Valid multi-byte sequences truncated by offset (lead byte sits before offset in view)
-        // Start at second byte of 2-byte 'é'
-        assertThatThrownBy(() -> getCodePointAt(view, offset + 1, length - 1, 0))
-                .isInstanceOf(InvalidUtf8Exception.class);
-        assertThatThrownBy(() -> getCodePointBefore(view, offset + 1, length - 1, 1))
-                .isInstanceOf(InvalidUtf8Exception.class)
-                .hasMessage("UTF-8 is not well formed");
-        assertThat(tryGetCodePointAt(view, offset + 1, length - 1, 0)).isEqualTo(-1);
-        assertThat(lengthOfCodePointSafe(view, offset + 1, length - 1, 0)).isEqualTo(1);
-        assertThatThrownBy(() -> lengthOfCodePoint(view, offset + 1, length - 1, 0))
-                .isInstanceOf(InvalidUtf8Exception.class);
-
-        // Start inside 4-byte '😀' (at byte 1, 2, or 3 of the 4-byte sequence)
-        for (int skip = 1; skip <= 3; skip++) {
-            int start = offset + 6 + skip;
-            int remaining = 4 - skip;
-            assertThatThrownBy(() -> getCodePointAt(view, start, remaining, 0))
-                    .isInstanceOf(InvalidUtf8Exception.class);
-            assertThatThrownBy(() -> getCodePointBefore(view, start, remaining, remaining))
-                    .isInstanceOf(InvalidUtf8Exception.class)
-                    .hasMessage("UTF-8 is not well formed");
-            assertThat(tryGetCodePointAt(view, start, remaining, 0)).isEqualTo(-1);
-            assertThat(lengthOfCodePointSafe(view, start, remaining, 0)).isEqualTo(1);
+        // Invalid range checks on a padded sub-slice where the out-of-range bytes still fit in the backing array
+        int[][] invalidRanges = {
+                {-1, 1},
+                {0, -1},
+                {0, view.length() + 1},
+                {1, view.length()},
+                {view.length(), 1},
+                {view.length() + 1, 0},
+        };
+        for (int[] range : invalidRanges) {
+            int invalidOffset = range[0];
+            int invalidLength = range[1];
+            assertThatThrownBy(() -> getCodePointAt(view, invalidOffset, invalidLength, 0))
+                    .isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> getCodePointBefore(view, invalidOffset, invalidLength, 1))
+                    .isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> tryGetCodePointAt(view, invalidOffset, invalidLength, 0))
+                    .isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> lengthOfCodePoint(view, invalidOffset, invalidLength, 0))
+                    .isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> lengthOfCodePointSafe(view, invalidOffset, invalidLength, 0))
+                    .isInstanceOf(IndexOutOfBoundsException.class);
         }
+        assertThatThrownBy(() -> getCodePointBefore(view, 0, view.length(), Integer.MIN_VALUE))
+                .isInstanceOf(IndexOutOfBoundsException.class);
+    }
 
-        // Malformed UTF-8 sequences inside a non-zero baseOffset Slice range
-        for (byte[] invalid : INVALID_SEQUENCES) {
-            byte[] invalidBacking = concat(new byte[] {'P', 'R', 'E'}, new byte[] {'x'}, invalid, new byte[] {'y'}, new byte[] {'P', 'O', 'S', 'T'});
-            Slice invalidView = wrappedBuffer(invalidBacking, 3, 1 + invalid.length + 1);
-            Slice expectedInvalid = wrappedBuffer(invalid);
-            assertThat(tryGetCodePointAt(invalidView, 1, invalid.length, 0))
-                    .isEqualTo(tryGetCodePointAt(expectedInvalid, 0))
-                    .isNegative();
-            assertThat(lengthOfCodePointSafe(invalidView, 1, invalid.length, 0))
-                    .isEqualTo(lengthOfCodePointSafe(expectedInvalid, 0));
+    private static void assertSameResultOrException(IntSupplier actual, IntSupplier expected)
+    {
+        int expectedValue;
+        try {
+            expectedValue = expected.getAsInt();
         }
-
-        // Explicit InvalidUtf8Exception checks for getCodePointAt / getCodePointBefore on 5-byte sequence in range
-        byte[] fiveByteBacking = concat(
-                new byte[] {'P', 'R', 'E'},
-                new byte[] {'x', START_5_BYTE, CONTINUATION_BYTE, CONTINUATION_BYTE, CONTINUATION_BYTE, CONTINUATION_BYTE, 'y'});
-        Slice fiveByteView = wrappedBuffer(fiveByteBacking, 3, 7);
-        assertThatThrownBy(() -> getCodePointAt(fiveByteView, 1, 5, 0))
-                .isInstanceOf(InvalidUtf8Exception.class)
-                .hasMessage("Illegal start 0xFB of code point");
-        assertThatThrownBy(() -> getCodePointBefore(fiveByteView, 1, 5, 5))
-                .isInstanceOf(InvalidUtf8Exception.class)
-                .hasMessage("UTF-8 is not well formed");
-        assertThat(tryGetCodePointAt(fiveByteView, 1, 5, 0)).isEqualTo(-5);
-        assertThat(lengthOfCodePointSafe(fiveByteView, 1, 5, 0)).isEqualTo(5);
-
-        // Invalid offset/length/position bounds checks
-        assertThatThrownBy(() -> getCodePointAt(view, -1, 1, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> getCodePointAt(view, 0, -1, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> getCodePointAt(view, 1, view.length(), 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> getCodePointAt(view, offset, 0, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> getCodePointAt(view, offset, length, -1)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> getCodePointAt(view, offset, length, length)).isInstanceOf(IndexOutOfBoundsException.class);
-
-        assertThatThrownBy(() -> getCodePointBefore(view, -1, 1, 1)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> getCodePointBefore(view, 0, -1, 1)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> getCodePointBefore(view, 1, view.length(), 1)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> getCodePointBefore(view, offset, 0, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> getCodePointBefore(view, offset, 0, 1)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> getCodePointBefore(view, offset, length, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> getCodePointBefore(view, offset, length, -1)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> getCodePointBefore(view, offset, length, length + 1)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> getCodePointBefore(view, offset, length, Integer.MIN_VALUE)).isInstanceOf(IndexOutOfBoundsException.class);
-
-        assertThatThrownBy(() -> tryGetCodePointAt(view, -1, 1, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> tryGetCodePointAt(view, 0, -1, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> tryGetCodePointAt(view, 1, view.length(), 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> tryGetCodePointAt(view, offset, 0, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> tryGetCodePointAt(view, offset, length, -1)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> tryGetCodePointAt(view, offset, length, length)).isInstanceOf(IndexOutOfBoundsException.class);
-
-        assertThatThrownBy(() -> lengthOfCodePointSafe(view, -1, 1, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> lengthOfCodePointSafe(view, 0, -1, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> lengthOfCodePointSafe(view, 1, view.length(), 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> lengthOfCodePointSafe(view, offset, 0, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> lengthOfCodePointSafe(view, offset, length, -1)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> lengthOfCodePointSafe(view, offset, length, length)).isInstanceOf(IndexOutOfBoundsException.class);
-
-        assertThatThrownBy(() -> lengthOfCodePoint(view, -1, 1, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> lengthOfCodePoint(view, 0, -1, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> lengthOfCodePoint(view, 1, view.length(), 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> lengthOfCodePoint(view, offset, 0, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> lengthOfCodePoint(view, offset, length, -1)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> lengthOfCodePoint(view, offset, length, length)).isInstanceOf(IndexOutOfBoundsException.class);
+        catch (RuntimeException expectedException) {
+            assertThatThrownBy(actual::getAsInt)
+                    .isInstanceOf(expectedException.getClass());
+            return;
+        }
+        assertThat(actual.getAsInt()).isEqualTo(expectedValue);
     }
 
     @Test
@@ -2066,12 +1971,15 @@ public class TestSliceUtf8
             }
         }
 
-        Slice sample = utf8Slice("hello");
+        // Use a padded sub-slice so out-of-range calls stay within the backing array and exercise the Slice range check
+        Slice sample = utf8Slice("!hello!").slice(1, 5);
         assertThat(isAscii(sample, sample.length(), 0)).isTrue();
         assertThat(isAscii(EMPTY_SLICE, 0, 0)).isTrue();
         assertThatThrownBy(() -> isAscii(sample, -1, 1)).isInstanceOf(IndexOutOfBoundsException.class);
         assertThatThrownBy(() -> isAscii(sample, 0, -1)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> isAscii(sample, 0, sample.length() + 1)).isInstanceOf(IndexOutOfBoundsException.class);
         assertThatThrownBy(() -> isAscii(sample, 1, sample.length())).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> isAscii(sample, sample.length(), 1)).isInstanceOf(IndexOutOfBoundsException.class);
         assertThatThrownBy(() -> isAscii(sample, sample.length() + 1, 0)).isInstanceOf(IndexOutOfBoundsException.class);
     }
 }

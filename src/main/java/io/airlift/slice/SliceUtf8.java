@@ -1626,6 +1626,7 @@ public final class SliceUtf8
 
     /**
      * Tries to get the UTF-8 encoded code point at {@code position} within a UTF-8 slice range.
+     * {@code position} is relative to {@code offset} (in {@code [0, length)}).
      *
      * @return the code point or negative the number of bytes in the invalid UTF-8 sequence.
      */
@@ -1974,7 +1975,8 @@ public final class SliceUtf8
 
     /**
      * Gets the UTF-8 sequence length of the code point at {@code position}
-     * within a UTF-8 slice range.
+     * within a UTF-8 slice range. {@code position} is relative to {@code offset}
+     * (in {@code [0, length)}).
      * <p>
      * Note: This method does not explicitly check for valid UTF-8, and may
      * return incorrect results or throw an exception for invalid UTF-8.
@@ -2014,7 +2016,8 @@ public final class SliceUtf8
 
     /**
      * Gets the UTF-8 sequence length of the code point at {@code position}
-     * within a UTF-8 slice range. Invalid encodings are handled safely.
+     * within a UTF-8 slice range. {@code position} is relative to {@code offset}
+     * (in {@code [0, length)}). Invalid encodings are handled safely.
      */
     public static int lengthOfCodePointSafe(Slice utf8, int offset, int length, int position)
     {
@@ -2180,6 +2183,7 @@ public final class SliceUtf8
 
     /**
      * Gets the UTF-8 encoded code point at {@code position} within a UTF-8 slice range.
+     * {@code position} is relative to {@code offset} (in {@code [0, length)}).
      * <p>
      * Note: This method does not explicitly check for valid UTF-8, and may
      * return incorrect results or throw an exception for invalid UTF-8.
@@ -2257,6 +2261,7 @@ public final class SliceUtf8
 
     /**
      * Gets the UTF-8 encoded code point before {@code position} within a UTF-8 slice range.
+     * {@code position} is relative to {@code offset} (in {@code [1, length]}).
      * <p>
      * Note: This method does not explicitly check for valid UTF-8, and may
      * return incorrect results or throw an exception for invalid UTF-8.
