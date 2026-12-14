@@ -861,7 +861,7 @@ public class TestSlice
         assertThat(slice.indexOf(twoBytePat, 25, 6)).isEqualTo(29);
         assertThat(slice.indexOf(twoBytePat, 25, 5)).isEqualTo(-1);
 
-        // 4-byte SWAR path (length >= 8 and candidates < 16)
+        // 8-byte SWAR and small scalar paths (candidates < 16)
         byte[] swarBacking = "ZZZZxxxxxxxxtestZZZZ".getBytes(UTF_8);
         Slice swarSlice = Slices.wrappedBuffer(swarBacking, 4, 16); // "xxxxxxxxtestZZZZ"
         assertThat(swarSlice.indexOf(testPat, 0, 12)).isEqualTo(8);   // match ending at offset + length (9 candidates)
@@ -917,7 +917,8 @@ public class TestSlice
     public static void assertIndexOf(Slice data, Slice pattern, int offset, int expected)
     {
         assertThat(data.indexOf(pattern, offset)).isEqualTo(expected);
-        assertThat(data.indexOfBruteForce(pattern, offset, data.length())).isEqualTo(expected);
+        assertThat(bruteForceIndexOf(data.byteArray(), data.byteArrayOffset(), data.length(), pattern.byteArray(), pattern.byteArrayOffset(), pattern.length(), offset))
+                .isEqualTo(expected);
     }
 
     private static void assertLastIndexOf(Slice data, Slice pattern, int expected)
@@ -942,7 +943,7 @@ public class TestSlice
         List<Integer> bruteForce = new ArrayList<>();
         index = 0;
         while (index >= 0 && index < data.length()) {
-            index = data.indexOfBruteForce(pattern, index, data.length());
+            index = bruteForceIndexOf(data.byteArray(), data.byteArrayOffset(), data.length(), pattern.byteArray(), pattern.byteArrayOffset(), pattern.length(), index);
             if (index >= 0) {
                 bruteForce.add(index);
                 index++;
@@ -1059,6 +1060,96 @@ public class TestSlice
     }
 
     @Test
+    public void testIndexOfExhaustive()
+    {
+        int[] patternLengths = {2, 3, 4, 5, 7, 8, 9, 16, 33};
+        for (int patternLength : patternLengths) {
+            Slice pattern = allocate(patternLength);
+            for (int i = 0; i < patternLength; i++) {
+                pattern.setByte(i, 0x20 + i);
+            }
+
+            for (int size = 1; size <= 96; size++) {
+                // Sentinel matching patterns outside the view catch a match reported outside the view
+                Slice backing = allocate(size + 2 * patternLength);
+                backing.setBytes(0, pattern);
+                backing.setBytes(patternLength + size, pattern);
+                Slice view = backing.slice(patternLength, size);
+                view.fill((byte) 0x01);
+
+                assertThat(view.indexOf(pattern))
+                        .describedAs("indexOf miss patLen=%d size=%d", patternLength, size)
+                        .isEqualTo(-1);
+
+                int candidates = size - patternLength + 1;
+                for (int pos = 0; pos < candidates; pos++) {
+                    view.setBytes(pos, pattern);
+                    assertThat(view.indexOf(pattern))
+                            .describedAs("indexOf patLen=%d size=%d pos=%d", patternLength, size, pos)
+                            .isEqualTo(pos);
+                    assertThat(view.indexOf(pattern, pos))
+                            .describedAs("indexOf(pos) patLen=%d size=%d pos=%d", patternLength, size, pos)
+                            .isEqualTo(pos);
+                    if (pos > 0) {
+                        assertThat(view.indexOf(pattern, pos - 1))
+                                .describedAs("indexOf(pos-1) patLen=%d size=%d pos=%d", patternLength, size, pos)
+                                .isEqualTo(pos);
+                    }
+                    assertThat(view.indexOf(pattern, pos + 1))
+                            .describedAs("indexOf(pos+1) patLen=%d size=%d pos=%d", patternLength, size, pos)
+                            .isEqualTo(-1);
+                    view.fill((byte) 0x01);
+                }
+            }
+        }
+
+        // Regions ending at the end of the backing array ensure candidate checks never over-read past the array
+        assertThat(utf8Slice("xxxxxxxab").indexOf(utf8Slice("ab"))).isEqualTo(7);
+        assertThat(utf8Slice("xxxxxxxabc").indexOf(utf8Slice("abc"))).isEqualTo(7);
+        assertThat(utf8Slice("xxxxxxxabcd").indexOf(utf8Slice("abcd"))).isEqualTo(7);
+        assertThat(utf8Slice("xxxxxxxabcde").indexOf(utf8Slice("abcde"))).isEqualTo(7);
+    }
+
+    @Test
+    public void testIndexOfSwarAndVectorEdgeCases()
+    {
+        // Classic SWAR borrow trap: 'a' (0x61) at index 10 immediately followed by '`' (0x60, xor with 'a' == 1)
+        // at index 11, then 'b' and 'c'. Must NOT false-match "ab" or "abc" at index 11.
+        Slice borrowTrap = allocate(80);
+        borrowTrap.fill((byte) 'x');
+        borrowTrap.setByte(10, 'a');
+        borrowTrap.setByte(11, '`');
+        borrowTrap.setByte(12, 'b');
+        borrowTrap.setByte(13, 'c');
+        assertThat(borrowTrap.indexOf(utf8Slice("ab"))).isEqualTo(-1);
+        // 8 start positions (indices 8..15) take the SWAR path in every execution, exercising the 3-byte first-byte re-check
+        assertThat(borrowTrap.indexOf(utf8Slice("abc"), 8, 10)).isEqualTo(-1);
+
+        // All-'a' filler before planting the pattern so non-matching positions hit both first and last anchors
+        Slice haystack = allocate(96);
+        for (Slice pattern : List.of(utf8Slice("aXa"), utf8Slice("aXYa"), utf8Slice("aXYZ123a"), utf8Slice("a0123456789abcda"))) {
+            int candidates = haystack.length() - pattern.length() + 1;
+            int[] positions = {0, 1, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, candidates - 1};
+            for (int pos : positions) {
+                haystack.fill((byte) 'a');
+                haystack.setBytes(pos, pattern);
+                assertThat(haystack.indexOf(pattern))
+                        .describedAs("common-endpoint pattern=%s pos=%d", pattern.toStringUtf8(), pos)
+                        .isEqualTo(pos);
+            }
+        }
+
+        // Binary bytes including high-bit values (0x80, 0xFF) and 0x00/0x01 pairs (xor == 1) to exercise borrow behavior
+        Slice binaryPattern = Slices.wrappedBuffer(new byte[] {(byte) 0x00, (byte) 0xFF, (byte) 0x80, (byte) 0x7F, (byte) 0x01});
+        Slice binaryData = allocate(80);
+        // Decoy 0x01 bytes after 0x00 filler exercise borrow-flagged false hits before the real match at index 53
+        binaryData.setByte(10, 0x01);
+        binaryData.setByte(14, 0x01);
+        binaryData.setBytes(53, binaryPattern);
+        assertThat(binaryData.indexOf(binaryPattern)).isEqualTo(53);
+    }
+
+    @Test
     public void testIndexOfAnyByte()
     {
         Slice slice = utf8Slice("appleappleappleappleappleappleappleappleappleappleappleappleappleappleapple!");
@@ -1159,7 +1250,7 @@ public class TestSlice
                 }
 
                 // Pattern searches with nonzero-offset pattern views, multiple matches, and straddling end patterns
-                for (int patternLength : new int[] {1, 2, 3, 4, 8, 16}) {
+                for (int patternLength : new int[] {1, 2, 3, 4, 5, 8, 16}) {
                     byte[] patternBacking = new byte[patternLength + 10];
                     Arrays.fill(patternBacking, absent);
                     int patOffset = 5;
@@ -1179,12 +1270,18 @@ public class TestSlice
                     }
                 }
 
-                // All-'a' data searched for "ab" and "a..b" catches a dropped last-byte filter in SliceVector.indexOf
+                // All-'a' data searched for near-miss patterns differing in only a single interior or trailing byte
                 byte[] uniformBuf = new byte[offset + length + 32];
                 Arrays.fill(uniformBuf, (byte) 'b');
                 Arrays.fill(uniformBuf, offset, offset + length, (byte) 'a');
                 Slice uniformView = Slices.wrappedBuffer(uniformBuf, offset, length);
-                for (Slice pat : List.of(utf8Slice("ab"), utf8Slice("aaab"), utf8Slice("aaaaaaaaaaaaaaab"))) {
+                for (Slice pat : List.of(
+                        utf8Slice("ab"),
+                        utf8Slice("aaab"),
+                        utf8Slice("aaaab"),
+                        utf8Slice("aaaba"),
+                        utf8Slice("abaaaaaaaaaaaaaa"),
+                        utf8Slice("aaaaaaaaaaaaaaab"))) {
                     byte[] patBytes = pat.getBytes();
                     assertPatternMatchesBruteForce(uniformView, uniformBuf, offset, length, pat, patBytes, 0, patBytes.length, "uniform");
                 }

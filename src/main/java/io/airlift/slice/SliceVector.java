@@ -407,10 +407,32 @@ final class SliceVector
         if (patternLength == 2) {
             return pos + numberOfTrailingZeros(bits);
         }
+        byte second = needle[needleOffset + 1];
+        if (patternLength == 3) {
+            while (bits != 0) {
+                int candidate = pos + numberOfTrailingZeros(bits);
+                if (haystack[candidate + 1] == second) {
+                    return candidate;
+                }
+                bits &= bits - 1;
+            }
+            return -1;
+        }
+        if (patternLength == 4) {
+            byte third = needle[needleOffset + 2];
+            while (bits != 0) {
+                int candidate = pos + numberOfTrailingZeros(bits);
+                if (haystack[candidate + 1] == second && haystack[candidate + 2] == third) {
+                    return candidate;
+                }
+                bits &= bits - 1;
+            }
+            return -1;
+        }
+        int innerEnd = patternLength - 1;
         while (bits != 0) {
-            int bit = numberOfTrailingZeros(bits);
-            int candidate = pos + bit;
-            if (Arrays.equals(haystack, candidate + 1, candidate + patternLength - 1, needle, needleOffset + 1, needleOffset + patternLength - 1)) {
+            int candidate = pos + numberOfTrailingZeros(bits);
+            if (haystack[candidate + 1] == second && Arrays.equals(haystack, candidate + 2, candidate + innerEnd, needle, needleOffset + 2, needleOffset + innerEnd)) {
                 return candidate;
             }
             bits &= bits - 1;
