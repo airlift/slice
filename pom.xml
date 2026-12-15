@@ -152,6 +152,7 @@
                             <argLine>@{argLine} -Xmx512m</argLine>
                             <includes>
                                 <include>io/airlift/slice/TestSlice.java</include>
+                                <include>io/airlift/slice/TestByteSet.java</include>
                             </includes>
                         </configuration>
                     </execution>
@@ -164,6 +165,7 @@
                             <argLine>@{argLine} -Xmx512m --add-modules jdk.incubator.vector -XX:MaxVectorSize=16</argLine>
                             <includes>
                                 <include>io/airlift/slice/TestSlice.java</include>
+                                <include>io/airlift/slice/TestByteSet.java</include>
                             </includes>
                         </configuration>
                     </execution>

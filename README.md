@@ -11,8 +11,8 @@ from primitive arrays.
 
 Slice uses the Vector API for UTF-8 validation, so callers that validate UTF-8 must start the JVM
 with `--add-modules jdk.incubator.vector`. Slice search (`indexOf`, `indexOfByte`, `indexOfAnyByte`,
-and `lastIndexOfByte`) and `SliceUtf8.isAscii` also use the Vector API when the module is present
-and fall back to SWAR otherwise.
+`indexOfAnyByteExcept`, and `lastIndexOfByte`, including `ByteSet` searches) and `SliceUtf8.isAscii`
+also use the Vector API when the module is present and fall back to SWAR or scalar scans otherwise.
 
 ## IO Streams
 
