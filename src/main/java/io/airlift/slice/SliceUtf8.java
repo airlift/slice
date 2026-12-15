@@ -58,6 +58,14 @@ public final class SliceUtf8
     // compareUtf16BE also uses it as the minimum length of a common prefix worth validating.
     private static final int VECTOR_UTF8_THRESHOLD = 16;
 
+    // Short strings do not amortize the setup and tail of the word decoder.
+    private static final int SWAR_BYTE_LENGTHS_THRESHOLD = 128;
+
+    // Copying a prefilled array avoids a separate fill for short ASCII text. Cap the template
+    // at 4 KiB to cover kilobyte-sized strings while limiting the memory retained by this class.
+    private static final byte[] ASCII_LENGTHS = repeatedLengths(4 * 1024, (byte) 1);
+    private static final long[] LENGTHS_BY_CONTINUATION_MASK = createLengthsByContinuationMask();
+
     private static final int[] LOWER_CODE_POINTS;
     private static final int[] UPPER_CODE_POINTS;
     private static final int[] TITLE_CODE_POINTS;
@@ -2410,23 +2418,173 @@ public final class SliceUtf8
             return new byte[0];
         }
 
-        if (isAsciiRaw(utf8, utf8Offset, utf8Length)) {
-            byte[] lengths = new byte[utf8Length];
-            Arrays.fill(lengths, (byte) 1);
-            return lengths;
+        int first = utf8[utf8Offset] & 0xFF;
+        if (first < 0x80 && isAsciiRaw(utf8, utf8Offset, utf8Length)) {
+            if (utf8Length <= ASCII_LENGTHS.length) {
+                return Arrays.copyOf(ASCII_LENGTHS, utf8Length);
+            }
+            return repeatedLengths(utf8Length, (byte) 1);
+        }
+        if (first >= 0xF0 && isFourByteRange(utf8, utf8Offset, utf8Length)) {
+            return repeatedLengths(utf8Length / 4, (byte) 4);
         }
 
         byte[] lengths = new byte[Math.max(8, utf8Length >>> 1)];
+        if (utf8Length < SWAR_BYTE_LENGTHS_THRESHOLD || hasFrequentThreeByteSequences((long) LONG_HANDLE.get(utf8, utf8Offset))) {
+            return codePointByteLengthsScalar(utf8, utf8Offset, utf8Length, 0, lengths, 0);
+        }
+        return codePointByteLengthsSwar(utf8, utf8Offset, utf8Length, lengths);
+    }
+
+    // The scalar loop is faster on text dominated by three-byte sequences. Sample the
+    // first word for two 1110xxxx leads, ignoring the last two bytes where a three-byte
+    // sequence could not fit. This only selects the decoder and does not validate UTF-8.
+    private static boolean hasFrequentThreeByteSequences(long word)
+    {
+        long leads = word & (word << 1) & (word << 2) & ~(word << 3) & 0x0000_8080_8080_8080L;
+        return Long.bitCount(leads) >= 2;
+    }
+
+    // Check only the leading and continuation bits of complete sequences in a little-endian word.
+    // Overlong encodings and surrogate sequences have the same lengths as in the scalar paths.
+    private static boolean isTwoByteRun(long word)
+    {
+        return (word & 0xC0E0_C0E0_C0E0_C0E0L) == 0x80C0_80C0_80C0_80C0L;
+    }
+
+    private static boolean isFourByteRun(long word)
+    {
+        return (word & 0xC0C0_C0F8_C0C0_C0F8L) == 0x8080_80F0_8080_80F0L;
+    }
+
+    // Check the final pair first to reject a different-width suffix without scanning the
+    // entire range twice. For an odd number of sequences, the last two pairs overlap.
+    private static boolean isFourByteRange(byte[] utf8, int offset, int length)
+    {
+        if (length < Long.BYTES || (length & 3) != 0) {
+            return false;
+        }
+        int last = offset + length - Long.BYTES;
+        if (!isFourByteRun((long) LONG_HANDLE.get(utf8, last))) {
+            return false;
+        }
+        for (int i = offset; i < last; i += Long.BYTES) {
+            if (!isFourByteRun((long) LONG_HANDLE.get(utf8, i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static byte[] repeatedLengths(int count, byte width)
+    {
+        byte[] lengths = new byte[count];
+        Arrays.fill(lengths, width);
+        return lengths;
+    }
+
+    private static byte[] codePointByteLengthsSwar(byte[] utf8, int utf8Offset, int utf8Length, byte[] lengths)
+    {
         int codePointCount = 0;
         int position = 0;
+        // One-, two- and four-byte widths divide eight evenly, so each word ends at a code point boundary.
+        while (position <= utf8Length - Long.BYTES && codePointCount <= lengths.length - Long.BYTES) {
+            long word = (long) LONG_HANDLE.get(utf8, utf8Offset + position);
+            if ((word & TOP_MASK64) == 0) {
+                LONG_HANDLE.set(lengths, codePointCount, 0x0101_0101_0101_0101L);
+                codePointCount += Long.BYTES;
+            }
+            else if (isTwoByteRun(word)) {
+                INT_HANDLE.set(lengths, codePointCount, 0x0202_0202);
+                codePointCount += Integer.BYTES;
+            }
+            else if (isFourByteRun(word)) {
+                SHORT_HANDLE.set(lengths, codePointCount, (short) 0x0404);
+                codePointCount += Short.BYTES;
+            }
+            else {
+                break;
+            }
+            position += Long.BYTES;
+        }
+
+        // Each new start byte completes the previous sequence. Seed the first one here.
+        // pending counts bytes already seen in the unfinished sequence, and expected marks
+        // the continuation bytes it still needs at the start of the next word.
+        int firstLength = position < utf8Length ? lengthOfCodePointFromStartByteSafe(utf8[utf8Offset + position]) : 0;
+        if (firstLength > 0 && firstLength <= 4) {
+            position++;
+            int pending = 1;
+            long expected = TOP_MASK64 & ((1L << ((firstLength - 1) * Byte.SIZE)) - 1);
+            while (position <= utf8Length - Long.BYTES) {
+                long word = (long) LONG_HANDLE.get(utf8, utf8Offset + position);
+                long nonAscii = word & TOP_MASK64;
+                if ((nonAscii | expected) == 0 && codePointCount <= lengths.length - Long.BYTES) {
+                    LONG_HANDLE.set(lengths, codePointCount, 0x0101_0101_0101_0100L + pending);
+                    codePointCount += Long.BYTES;
+                    pending = 1;
+                    position += Long.BYTES;
+                    continue;
+                }
+
+                // Check the positions of continuation bytes, including those owed by the previous
+                // word. Leave unexpected byte layouts and leads longer than four bytes to the scalar loop.
+                long lead = nonAscii & (word << 1);
+                long continuation = nonAscii ^ lead;
+                long lead3 = lead & (word << 2);
+                long lead4 = lead3 & (word << 3);
+                expected |= (lead << 8) | (lead3 << 16) | (lead4 << 24);
+                if (continuation != expected || (lead4 & (word << 4)) != 0) {
+                    break;
+                }
+                expected = (lead >>> 56) | (lead3 >>> 48) | (lead4 >>> 40);
+
+                // Gather the high bit of each byte into a mask. The first length in the
+                // table only includes bytes from this word, so add the carried bytes.
+                int mask = (int) ((continuation * 0x0002_0408_1020_4081L) >>> 56);
+                long packed = LENGTHS_BY_CONTINUATION_MASK[mask] + pending;
+                if (codePointCount > lengths.length - Long.BYTES) {
+                    // The remaining lengths may still fit, especially for two-byte text.
+                    // Finish a short tail one length at a time to avoid growing and trimming.
+                    if (utf8Length - position < 2 * Long.BYTES) {
+                        break;
+                    }
+                    lengths = Arrays.copyOf(lengths, utf8Length);
+                }
+                LONG_HANDLE.set(lengths, codePointCount, packed);
+                // Each start completes one sequence. Carry the last start and its trailing
+                // continuations into the next word.
+                codePointCount += Long.BYTES - Integer.bitCount(mask);
+                pending = 1 + (Long.numberOfLeadingZeros(~continuation & TOP_MASK64) >>> 3);
+                position += Long.BYTES;
+            }
+            // Resume at the last unreported start byte, including on malformed input.
+            position -= pending;
+        }
+        return codePointByteLengthsScalar(utf8, utf8Offset, utf8Length, position, lengths, codePointCount);
+    }
+
+    private static byte[] codePointByteLengthsScalar(byte[] utf8, int utf8Offset, int utf8Length, int position, byte[] lengths, int codePointCount)
+    {
         while (position < utf8Length) {
-            int codePointLength = lengthOfCodePointFromStartByteSafe(utf8[utf8Offset + position]);
-            if (codePointLength < 0 || position + codePointLength > utf8Length) {
+            // Check the wider sequences first, especially for the three-byte text routed here.
+            byte startByte = utf8[utf8Offset + position];
+            int codePointLength;
+            if ((startByte & 0xF0) == 0xE0) {
+                codePointLength = 3;
+            }
+            else if ((startByte & 0xF8) == 0xF0) {
+                codePointLength = 4;
+            }
+            else {
+                codePointLength = lengthOfCodePointFromStartByteSafe(startByte);
+            }
+            if (codePointLength < 0 || codePointLength > utf8Length - position) {
                 throw new InvalidUtf8Exception("Invalid UTF-8 sequence at position " + position);
             }
 
             if (codePointCount == lengths.length) {
-                lengths = Arrays.copyOf(lengths, lengths.length * 2);
+                lengths = Arrays.copyOf(lengths, utf8Length);
             }
             lengths[codePointCount] = (byte) codePointLength;
             codePointCount++;
@@ -2437,6 +2595,27 @@ public final class SliceUtf8
             return lengths;
         }
         return Arrays.copyOf(lengths, codePointCount);
+    }
+
+    // Each clear bit marks a start byte. Pack the distances between starts into a
+    // little-endian word, leaving the last sequence open until the next start arrives.
+    // The first entry counts only bytes in this word. The caller adds the pending bytes
+    // from the sequence that started in the previous word.
+    private static long[] createLengthsByContinuationMask()
+    {
+        long[] lengths = new long[256];
+        for (int mask = 0; mask < lengths.length; mask++) {
+            int start = 0;
+            int shift = 0;
+            for (int i = 0; i < Long.BYTES; i++) {
+                if ((mask & (1 << i)) == 0) {
+                    lengths[mask] |= (long) (i - start) << shift;
+                    shift += Byte.SIZE;
+                    start = i;
+                }
+            }
+        }
+        return lengths;
     }
 
     /**
