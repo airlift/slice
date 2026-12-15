@@ -430,6 +430,12 @@ public class SliceUtf8Benchmark
     }
 
     @Benchmark
+    public byte[] benchmarkCodePointByteLengthsText(Utf8TextData data)
+    {
+        return codePointByteLengths(data.getSlice());
+    }
+
+    @Benchmark
     public int benchmarkTrinoPadStringCodePointLengthsSliceUtf8Helper(TrinoPadData data)
     {
         return checksum(codePointByteLengths(data.getPadString()));
@@ -642,10 +648,10 @@ public class SliceUtf8Benchmark
     {
         // 12 is a whole number of two, three and four byte sequences, so it stays below the
         // vector threshold for every text; 7 and 15 round up for some texts (reported by setup)
-        @Param({"7", "12", "15", "16", "100", "1000"})
+        @Param({"7", "12", "15", "16", "100", "1000", "1024", "4096"})
         private int length;
 
-        @Param({"ascii", "latin", "cjk", "emoji", "mixed"})
+        @Param({"ascii", "sparse", "latin", "twoByte", "alternating", "cjk", "emoji", "mixed"})
         private String text;
 
         private Slice slice;
@@ -660,8 +666,13 @@ public class SliceUtf8Benchmark
             while (true) {
                 int codePoint = switch (text) {
                     case "ascii" -> 'a' + random.nextInt(26);
+                    // one two-byte character every 64 bytes
+                    case "sparse" -> builder.length() % 63 == 0 ? 'é' : 'a' + random.nextInt(26);
                     // mostly ASCII with occasional two byte characters, like western European text
                     case "latin" -> random.nextInt(10) == 0 ? 0xC0 + random.nextInt(0x7FF - 0xC0) : 'a' + random.nextInt(26);
+                    case "twoByte" -> 0x80 + random.nextInt(0x800 - 0x80);
+                    // alternate a two-byte character with two ASCII bytes
+                    case "alternating" -> builder.length() % 3 == 0 ? 'é' : 'a' + random.nextInt(26);
                     // three byte characters with occasional ASCII punctuation
                     case "cjk" -> random.nextInt(10) == 0 ? ' ' : 0x4E00 + random.nextInt(0x9FFF - 0x4E00);
                     case "emoji" -> 0x1F300 + random.nextInt(0x1FAFF - 0x1F300);

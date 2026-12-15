@@ -364,17 +364,162 @@ public class TestSliceUtf8
         assertCodePointByteLengths(STRING_OO);
         assertCodePointByteLengths(STRING_ASCII_CODE_POINTS);
         assertCodePointByteLengths(STRING_ALL_CODE_POINTS_RANDOM);
+        assertCodePointByteLengths("a".repeat(1024) + "é");
+        assertCodePointByteLengths("é".repeat(513));
+    }
+
+    @Test
+    public void testCodePointByteLengthsForAsciiAreIndependent()
+    {
+        for (int length : new int[] {1, 63, 64, 4095, 4096, 4097}) {
+            Slice text = utf8Slice("a".repeat(length));
+            byte[] lengths = codePointByteLengths(text);
+            assertThat(lengths).as("length=%d", length).hasSize(length).containsOnly((byte) 1);
+            Arrays.fill(lengths, (byte) 0);
+            assertThat(codePointByteLengths(text)).as("length=%d", length).hasSize(length).containsOnly((byte) 1);
+        }
+    }
+
+    @Test
+    public void testCodePointByteLengthsAtWordDecoderThreshold()
+    {
+        for (int length : new int[] {127, 128, 129}) {
+            String text = "éA🌍B".repeat(length / 8) + "a".repeat(length % 8);
+            assertCodePointByteLengths(text);
+            assertByteLengthsMatchScalar(concat(text.getBytes(UTF_8), new byte[] {START_2_BYTE}));
+            assertCodePointByteLengths("中".repeat(length / 3) + "a".repeat(length % 3));
+        }
+    }
+
+    @Test
+    public void testCodePointByteLengthsForFourByteSequences()
+    {
+        for (int count : new int[] {0, 1, 2, 3, 4, 7, 8, 63, 64, 128}) {
+            String prefix = "😀🌍🚀".repeat(count);
+            for (String suffix : List.of("", "🌟", "abcd", "abcd😀🌍", "éø😀", "中a🌍")) {
+                String text = prefix + suffix;
+                byte[] bytes = text.getBytes(UTF_8);
+                Slice view = wrappedBuffer(concat(new byte[] {1}, bytes, new byte[] {CONTINUATION_BYTE}), 1, bytes.length);
+                assertCodePointByteLengths(view, text, "count=%d suffix=%s".formatted(count, suffix));
+            }
+        }
     }
 
     private static void assertCodePointByteLengths(String value)
     {
-        Slice utf8 = utf8Slice(value);
+        assertCodePointByteLengths(utf8Slice(value), value, "length=" + value.length());
+    }
+
+    private static void assertCodePointByteLengths(Slice utf8, String value, String description)
+    {
         int[] codePoints = value.codePoints().toArray();
         byte[] expectedLengths = new byte[codePoints.length];
         for (int index = 0; index < codePoints.length; index++) {
             expectedLengths[index] = (byte) lengthOfCodePoint(codePoints[index]);
         }
-        assertThat(codePointByteLengths(utf8)).isEqualTo(expectedLengths);
+        assertThat(codePointByteLengths(utf8)).as(description).isEqualTo(expectedLengths);
+    }
+
+    @Test
+    public void testCodePointByteLengthsForMixedWords()
+    {
+        assertMixedWords("", Long.BYTES);
+    }
+
+    // Generate every combination of sequence widths that fills a word, then shift
+    // each combination across the word boundary.
+    private static void assertMixedWords(String word, int remaining)
+    {
+        if (remaining > 0) {
+            for (int width = 1; width <= Math.min(4, remaining); width++) {
+                String character = switch (width) {
+                    case 1 -> Character.toString('a' + remaining);
+                    case 2 -> Character.toString('é' + remaining);
+                    case 3 -> "中";
+                    case 4 -> "😀";
+                    default -> throw new AssertionError(width);
+                };
+                assertMixedWords(word + character, remaining - width);
+            }
+            return;
+        }
+
+        for (int prefix = 0; prefix < Long.BYTES; prefix++) {
+            String text = "a".repeat(prefix) + word.repeat(128);
+            assertCodePointByteLengths(utf8Slice(text), text, "prefix=%d word=%s".formatted(prefix, word));
+        }
+    }
+
+    @Test
+    public void testCodePointByteLengthsAcrossRuns()
+    {
+        for (int prefix = 0; prefix < 16; prefix++) {
+            for (int count : new int[] {1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 64, 129}) {
+                String text = "a".repeat(prefix) + "éøßλ".repeat(count) + "中文".repeat(count) + "abcdefgh".repeat(count) + "😀🌍".repeat(count);
+                byte[] bytes = text.getBytes(UTF_8);
+                // Include ranges ending at the array boundary so overreads fail.
+                byte[] padding = prefix == 0 ? new byte[0] : new byte[] {CONTINUATION_BYTE};
+                byte[] padded = concat(new byte[] {INVALID_FF_BYTE, 1, 2}, bytes, padding);
+                Slice view = wrappedBuffer(padded, 3, bytes.length);
+                assertCodePointByteLengths(view, text, "prefix=%d count=%d".formatted(prefix, count));
+            }
+        }
+    }
+
+    @Test
+    public void testCodePointByteLengthsForInvalidSequencesAcrossRuns()
+    {
+        byte[] ascii = "abcdefgh".repeat(128).getBytes(UTF_8);
+        byte[] twoByte = "éøßλ".repeat(128).getBytes(UTF_8);
+        for (byte[] invalid : INVALID_SEQUENCES) {
+            for (int prefix = 0; prefix < Long.BYTES; prefix++) {
+                byte[] bytes = concat("a".repeat(prefix).getBytes(UTF_8), invalid, ascii);
+                assertByteLengthsMatchScalar(bytes);
+            }
+        }
+
+        // The last lead in a word requires a continuation even if the next word is all ASCII.
+        assertByteLengthsMatchScalar(concat("éa😀b".repeat(3).getBytes(UTF_8), new byte[] {(byte) 0xC2, X_CHAR}, ascii));
+
+        byte[] truncated = concat(ascii, twoByte, new byte[] {START_2_BYTE, CONTINUATION_BYTE});
+        assertThatThrownBy(() -> codePointByteLengths(truncated, 1, truncated.length - 2))
+                .isInstanceOf(InvalidUtf8Exception.class)
+                .hasMessage("Invalid UTF-8 sequence at position %d", ascii.length + twoByte.length - 1);
+
+        // A bad byte after a split sequence must still report its offset within the view.
+        for (int prefix = 0; prefix < Long.BYTES; prefix++) {
+            byte[] valid = ("éa😀b" + "中文".repeat(7) + "a".repeat(prefix) + "😀").getBytes(UTF_8);
+            byte[] malformed = concat(new byte[] {1}, valid, new byte[] {CONTINUATION_BYTE}, ascii);
+            assertThatThrownBy(() -> codePointByteLengths(malformed, 1, malformed.length - 1))
+                    .as("prefix=%d", prefix)
+                    .isInstanceOf(InvalidUtf8Exception.class)
+                    .hasMessage("Invalid UTF-8 sequence at position " + valid.length);
+        }
+    }
+
+    // The original scalar decoder takes the width solely from the start byte, including
+    // five- and six-byte leads, and skips that many bytes without checking continuations.
+    private static void assertByteLengthsMatchScalar(byte[] bytes)
+    {
+        byte[] expected = new byte[bytes.length];
+        int count = 0;
+        int position = 0;
+        while (position < bytes.length) {
+            int leadingOnes = Integer.numberOfLeadingZeros(~(bytes[position] << 24));
+            int width = Math.max(1, leadingOnes);
+            if (leadingOnes == 1 || width > 6 || width > bytes.length - position) {
+                assertThatThrownBy(() -> codePointByteLengths(bytes, 0, bytes.length))
+                        .as("input=%s", HexFormat.of().formatHex(bytes))
+                        .isInstanceOf(InvalidUtf8Exception.class)
+                        .hasMessage("Invalid UTF-8 sequence at position %d", position);
+                return;
+            }
+            expected[count++] = (byte) width;
+            position += width;
+        }
+        assertThat(codePointByteLengths(bytes, 0, bytes.length))
+                .as("input=%s", HexFormat.of().formatHex(bytes))
+                .isEqualTo(Arrays.copyOf(expected, count));
     }
 
     @Test
