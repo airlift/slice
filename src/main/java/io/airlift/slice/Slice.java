@@ -1235,6 +1235,90 @@ public final class Slice
         return matches != 0 ? lastStart + (numberOfTrailingZeros(matches) >>> 3) : -1;
     }
 
+    /**
+     * Returns the index of the first byte in this slice contained in {@code set},
+     * or {@code -1} if none occurs.
+     */
+    public int indexOfAnyByte(ByteSet set)
+    {
+        requireNonNull(set, "set is null");
+        int found = set.indexOfAnyUnchecked(base, baseOffset, baseOffset + size);
+        return found < 0 ? -1 : found - baseOffset;
+    }
+
+    /**
+     * Returns the absolute index of the first byte at or after {@code offset}
+     * contained in {@code set}, or {@code -1} if none occurs in the remainder of this slice.
+     *
+     * @throws IndexOutOfBoundsException if {@code offset} is negative or greater than {@code length()}
+     */
+    public int indexOfAnyByte(ByteSet set, int offset)
+    {
+        requireNonNull(set, "set is null");
+        checkFromIndexSize(offset, 0, size);
+        int found = set.indexOfAnyUnchecked(base, baseOffset + offset, baseOffset + size);
+        return found < 0 ? -1 : found - baseOffset;
+    }
+
+    /**
+     * Returns the absolute index of the first byte within {@code [offset, offset + length)}
+     * contained in {@code set}, or {@code -1} if none occurs in the specified region.
+     *
+     * @throws IndexOutOfBoundsException if {@code offset} or {@code length} is negative,
+     * or {@code offset + length} is greater than {@code length()}
+     */
+    public int indexOfAnyByte(ByteSet set, int offset, int length)
+    {
+        requireNonNull(set, "set is null");
+        checkFromIndexSize(offset, length, size);
+        int start = baseOffset + offset;
+        int found = set.indexOfAnyUnchecked(base, start, start + length);
+        return found < 0 ? -1 : found - baseOffset;
+    }
+
+    /**
+     * Returns the index of the first byte in this slice not contained in {@code set},
+     * or {@code -1} if every byte in this slice is contained in {@code set}.
+     */
+    public int indexOfAnyByteExcept(ByteSet set)
+    {
+        requireNonNull(set, "set is null");
+        int found = set.indexOfAnyExceptUnchecked(base, baseOffset, baseOffset + size);
+        return found < 0 ? -1 : found - baseOffset;
+    }
+
+    /**
+     * Returns the absolute index of the first byte at or after {@code offset}
+     * not contained in {@code set}, or {@code -1} if every byte in the remainder of this slice
+     * is contained in {@code set}.
+     *
+     * @throws IndexOutOfBoundsException if {@code offset} is negative or greater than {@code length()}
+     */
+    public int indexOfAnyByteExcept(ByteSet set, int offset)
+    {
+        requireNonNull(set, "set is null");
+        checkFromIndexSize(offset, 0, size);
+        int found = set.indexOfAnyExceptUnchecked(base, baseOffset + offset, baseOffset + size);
+        return found < 0 ? -1 : found - baseOffset;
+    }
+
+    /**
+     * Returns the absolute index of the first byte within {@code [offset, offset + length)}
+     * not contained in {@code set}, or {@code -1} if every byte in the specified region
+     * is contained in {@code set}.
+     *
+     * @throws IndexOutOfBoundsException if {@code offset} or {@code length} is negative,
+     * or {@code offset + length} is greater than {@code length()}
+     */
+    public int indexOfAnyByteExcept(ByteSet set, int offset, int length)
+    {
+        requireNonNull(set, "set is null");
+        checkFromIndexSize(offset, length, size);
+        int start = baseOffset + offset;
+        int found = set.indexOfAnyExceptUnchecked(base, start, start + length);
+        return found < 0 ? -1 : found - baseOffset;
+    }
+
     private static long repeat(byte b)
     {
         return (b & 0xFFL) * 0x01010101_01010101L;
