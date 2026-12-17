@@ -63,6 +63,8 @@ final class ByteSetVector
     // 16-bit lanes and masking with 0x0F compiles to two instructions. ARM64 has native byte ushr.
     private static final boolean IS_AARCH64 = System.getProperty("os.arch", "").equals("aarch64");
     private static final boolean USE_SHORT_HIGH_NIBBLE_SHIFT = !IS_AARCH64;
+    private static final boolean USE_RANGE_ZERO_PLUS2_PROBE = IS_AARCH64 && LENGTH == 16;
+    private static final int RANGE_ZERO_PLUS2_PROBE_LENGTH = 128;
 
     private static final byte[] BIT_MASK_16 = {
             1, 2, 4, 8, 16, 32, 64, (byte) 0x80,
@@ -503,9 +505,9 @@ final class ByteSetVector
         byte threshold = set.threshold;
         byte b0 = set.b0;
         byte b1 = set.b1;
-        // When 128 bits is the preferred width, the short loop can scan up to four vectors
-        // without the setup cost of the bulk search.
-        if (end - start < LENGTH || (LENGTH == 16 && end - start <= UNROLLED_LENGTH)) {
+        // A short token can have a long search window. On 128-bit ARM, probe the first 128 bytes
+        // one vector at a time. Other 128-bit targets use the short loop only for up to four vectors.
+        if (end - start < LENGTH || USE_RANGE_ZERO_PLUS2_PROBE || (LENGTH == 16 && end - start <= UNROLLED_LENGTH)) {
             return shortRangeZeroPlus2(bytes, start, end, threshold, b0, b1, except);
         }
         ByteVector vf = ByteVector.fromArray(SPECIES, bytes, start);
@@ -583,7 +585,14 @@ final class ByteSetVector
             // The previous loads already ruled out matches in the overlapping bytes.
             pos = Math.min(pos, end - LENGTH);
             ByteVector x = ByteVector.fromArray(SPECIES, bytes, pos);
-            VectorMask<Byte> m = x.compare(LT, vThreshold).or(x.compare(EQ, v0)).or(x.compare(EQ, v1));
+            VectorMask<Byte> extra;
+            if (IS_AARCH64) {
+                extra = x.lanewise(XOR, v0).lanewise(UMIN, x.lanewise(XOR, v1)).compare(EQ, (byte) 0);
+            }
+            else {
+                extra = x.compare(EQ, v0).or(x.compare(EQ, v1));
+            }
+            VectorMask<Byte> m = x.compare(LT, vThreshold).or(extra);
             VectorMask<Byte> hits = except ? m.not() : m;
             if (hits.anyTrue()) {
                 return pos + hits.firstTrue();
@@ -593,12 +602,21 @@ final class ByteSetVector
         return -1;
     }
 
-    private static int shortRangeZeroPlus2(byte[] bytes, int pos, int end, byte threshold, byte b0, byte b1, boolean except)
+    private static int shortRangeZeroPlus2(byte[] bytes, int start, int end, byte threshold, byte b0, byte b1, boolean except)
     {
         int last = end - 16;
+        int pos = start;
         while (true) {
             ByteVector v = ByteVector.fromArray(ByteVector.SPECIES_128, bytes, pos);
-            VectorMask<Byte> m = v.compare(LT, threshold).or(v.compare(EQ, b0)).or(v.compare(EQ, b1));
+            VectorMask<Byte> extra;
+            if (IS_AARCH64) {
+                // The unsigned minimum is zero if either byte matches. On SVE this saves a predicate comparison.
+                extra = v.lanewise(XOR, b0).lanewise(UMIN, v.lanewise(XOR, b1)).compare(EQ, (byte) 0);
+            }
+            else {
+                extra = v.compare(EQ, b0).or(v.compare(EQ, b1));
+            }
+            VectorMask<Byte> m = v.compare(LT, threshold).or(extra);
             VectorMask<Byte> hits = except ? m.not() : m;
             if (hits.anyTrue()) {
                 return pos + hits.firstTrue();
@@ -606,7 +624,11 @@ final class ByteSetVector
             if (pos == last) {
                 return -1;
             }
-            pos = Math.min(pos + 16, last);
+            pos += 16;
+            if (USE_RANGE_ZERO_PLUS2_PROBE && pos - start >= RANGE_ZERO_PLUS2_PROBE_LENGTH && end - pos >= UNROLLED_LENGTH) {
+                return loopRangeZeroPlus2(bytes, pos, end, threshold, b0, b1, except);
+            }
+            pos = Math.min(pos, last);
         }
     }
 

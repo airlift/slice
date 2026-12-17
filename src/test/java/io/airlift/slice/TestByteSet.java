@@ -204,6 +204,7 @@ public class TestByteSet
                 ByteSet.builder().addRange(0x00, 0x1F).add('"').addRange(0x7F, 0xFF).build(),
                 ByteSet.builder().addRange(0x80, 0xA0).add(0xF0).build(),
                 JSON_STRING_STOP,
+                ByteSet.builder().addRange(0x80, 0xA0).add(0x00).add(0xE0).build(),
                 ByteSet.builder().addRange(0x80, 0xA0).add(0xC0).add(0xE0).build(),
                 ByteSet.builder().addRange('0', '9').add('-').build(),
                 ByteSet.builder().addRange('a', 'z').add('_').add('-').build(),
@@ -437,7 +438,7 @@ public class TestByteSet
         // Test lengths around every SWAR, 128-bit, 256-bit, 512-bit, and 4x-unrolled boundary
         int[] lengths = {
                 0, 1, 2, 3, 7, 8, 9, 14, 15, 16, 17, 23, 24, 31, 32, 33,
-                47, 48, 63, 64, 65, 79, 80, 95, 96, 127, 128, 129, 144, 192, 255, 256, 257, 320
+                47, 48, 63, 64, 65, 79, 80, 95, 96, 127, 128, 129, 144, 191, 192, 193, 255, 256, 257, 320
         };
         int[] offsets = {0, 1, 7, 13};
 
