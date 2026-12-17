@@ -503,13 +503,17 @@ final class ByteSetVector
         byte threshold = set.threshold;
         byte b0 = set.b0;
         byte b1 = set.b1;
-        if (end - start < LENGTH) {
+        // When 128 bits is the preferred width, the short loop can scan up to four vectors
+        // without the setup cost of the bulk search.
+        if (end - start < LENGTH || (LENGTH == 16 && end - start <= UNROLLED_LENGTH)) {
             return shortRangeZeroPlus2(bytes, start, end, threshold, b0, b1, except);
         }
         ByteVector vf = ByteVector.fromArray(SPECIES, bytes, start);
         VectorMask<Byte> mf = vf.compare(LT, threshold).or(vf.compare(EQ, b0)).or(vf.compare(EQ, b1));
-        if (hasHit(mf, except)) {
-            return start + firstHit(mf, except);
+        // C2 can allocate a mask when it fails to inline a helper that takes the mask as an argument.
+        VectorMask<Byte> hits = except ? mf.not() : mf;
+        if (hits.anyTrue()) {
+            return start + hits.firstTrue();
         }
         return loopRangeZeroPlus2(bytes, start + LENGTH, end, threshold, b0, b1, except);
     }
@@ -526,6 +530,10 @@ final class ByteSetVector
             ByteVector x1 = ByteVector.fromArray(SPECIES, bytes, pos + LENGTH);
             ByteVector x2 = ByteVector.fromArray(SPECIES, bytes, pos + 2 * LENGTH);
             ByteVector x3 = ByteVector.fromArray(SPECIES, bytes, pos + 3 * LENGTH);
+            VectorMask<Byte> m0;
+            VectorMask<Byte> m1;
+            VectorMask<Byte> m2;
+            VectorMask<Byte> m3;
             if (IS_AARCH64) {
                 ByteVector d0 = x0.max(vLast).lanewise(XOR, vLast).lanewise(UMIN, x0.lanewise(XOR, v0)).lanewise(UMIN, x0.lanewise(XOR, v1));
                 ByteVector d1 = x1.max(vLast).lanewise(XOR, vLast).lanewise(UMIN, x1.lanewise(XOR, v0)).lanewise(UMIN, x1.lanewise(XOR, v1));
@@ -534,72 +542,72 @@ final class ByteSetVector
                 boolean hit = except
                         ? d0.or(d1).or(d2.or(d3)).compare(NE, (byte) 0).anyTrue()
                         : d0.lanewise(UMIN, d1).lanewise(UMIN, d2.lanewise(UMIN, d3)).compare(EQ, (byte) 0).anyTrue();
-                if (hit) {
-                    VectorMask<Byte> m0 = d0.compare(EQ, (byte) 0);
-                    if (hasHit(m0, except)) {
-                        return pos + firstHit(m0, except);
-                    }
-                    VectorMask<Byte> m1 = d1.compare(EQ, (byte) 0);
-                    if (hasHit(m1, except)) {
-                        return pos + LENGTH + firstHit(m1, except);
-                    }
-                    VectorMask<Byte> m2 = d2.compare(EQ, (byte) 0);
-                    if (hasHit(m2, except)) {
-                        return pos + 2 * LENGTH + firstHit(m2, except);
-                    }
-                    return pos + 3 * LENGTH + firstHit(d3.compare(EQ, (byte) 0), except);
+                if (!hit) {
+                    continue;
                 }
+                m0 = d0.compare(EQ, (byte) 0);
+                m1 = d1.compare(EQ, (byte) 0);
+                m2 = d2.compare(EQ, (byte) 0);
+                m3 = d3.compare(EQ, (byte) 0);
             }
             else {
-                VectorMask<Byte> m0 = x0.compare(LT, vThreshold).or(x0.compare(EQ, v0)).or(x0.compare(EQ, v1));
-                VectorMask<Byte> m1 = x1.compare(LT, vThreshold).or(x1.compare(EQ, v0)).or(x1.compare(EQ, v1));
-                VectorMask<Byte> m2 = x2.compare(LT, vThreshold).or(x2.compare(EQ, v0)).or(x2.compare(EQ, v1));
-                VectorMask<Byte> m3 = x3.compare(LT, vThreshold).or(x3.compare(EQ, v0)).or(x3.compare(EQ, v1));
-                if (hasHitFour(m0, m1, m2, m3, except)) {
-                    if (hasHit(m0, except)) {
-                        return pos + firstHit(m0, except);
-                    }
-                    if (hasHit(m1, except)) {
-                        return pos + LENGTH + firstHit(m1, except);
-                    }
-                    if (hasHit(m2, except)) {
-                        return pos + 2 * LENGTH + firstHit(m2, except);
-                    }
-                    return pos + 3 * LENGTH + firstHit(m3, except);
+                m0 = x0.compare(LT, vThreshold).or(x0.compare(EQ, v0)).or(x0.compare(EQ, v1));
+                m1 = x1.compare(LT, vThreshold).or(x1.compare(EQ, v0)).or(x1.compare(EQ, v1));
+                m2 = x2.compare(LT, vThreshold).or(x2.compare(EQ, v0)).or(x2.compare(EQ, v1));
+                m3 = x3.compare(LT, vThreshold).or(x3.compare(EQ, v0)).or(x3.compare(EQ, v1));
+                boolean hit = except
+                        ? !m0.and(m1).and(m2.and(m3)).allTrue()
+                        : m0.or(m1).or(m2.or(m3)).anyTrue();
+                if (!hit) {
+                    continue;
                 }
             }
+            if (except) {
+                m0 = m0.not();
+                m1 = m1.not();
+                m2 = m2.not();
+                m3 = m3.not();
+            }
+            if (m0.anyTrue()) {
+                return pos + m0.firstTrue();
+            }
+            if (m1.anyTrue()) {
+                return pos + LENGTH + m1.firstTrue();
+            }
+            if (m2.anyTrue()) {
+                return pos + 2 * LENGTH + m2.firstTrue();
+            }
+            return pos + 3 * LENGTH + m3.firstTrue();
         }
-        int singleLimit = end - LENGTH;
-        for (; pos < singleLimit; pos += LENGTH) {
+        while (pos < end) {
+            // The previous loads already ruled out matches in the overlapping bytes.
+            pos = Math.min(pos, end - LENGTH);
             ByteVector x = ByteVector.fromArray(SPECIES, bytes, pos);
             VectorMask<Byte> m = x.compare(LT, vThreshold).or(x.compare(EQ, v0)).or(x.compare(EQ, v1));
-            if (hasHit(m, except)) {
-                return pos + firstHit(m, except);
+            VectorMask<Byte> hits = except ? m.not() : m;
+            if (hits.anyTrue()) {
+                return pos + hits.firstTrue();
             }
-        }
-        if (pos < end) {
-            ByteVector x = ByteVector.fromArray(SPECIES, bytes, singleLimit);
-            VectorMask<Byte> m = x.compare(LT, vThreshold).or(x.compare(EQ, v0)).or(x.compare(EQ, v1));
-            if (hasHit(m, except)) {
-                return singleLimit + firstHit(m, except);
-            }
+            pos += LENGTH;
         }
         return -1;
     }
 
-    private static int shortRangeZeroPlus2(byte[] bytes, int start, int end, byte threshold, byte b0, byte b1, boolean except)
+    private static int shortRangeZeroPlus2(byte[] bytes, int pos, int end, byte threshold, byte b0, byte b1, boolean except)
     {
-        int limit16 = end - 16;
-        for (int pos = start; pos < limit16; pos += 16) {
+        int last = end - 16;
+        while (true) {
             ByteVector v = ByteVector.fromArray(ByteVector.SPECIES_128, bytes, pos);
             VectorMask<Byte> m = v.compare(LT, threshold).or(v.compare(EQ, b0)).or(v.compare(EQ, b1));
-            if (hasHit(m, except)) {
-                return pos + firstHit(m, except);
+            VectorMask<Byte> hits = except ? m.not() : m;
+            if (hits.anyTrue()) {
+                return pos + hits.firstTrue();
             }
+            if (pos == last) {
+                return -1;
+            }
+            pos = Math.min(pos + 16, last);
         }
-        ByteVector v = ByteVector.fromArray(ByteVector.SPECIES_128, bytes, limit16);
-        VectorMask<Byte> m = v.compare(LT, threshold).or(v.compare(EQ, b0)).or(v.compare(EQ, b1));
-        return hasHit(m, except) ? limit16 + firstHit(m, except) : -1;
     }
 
     // ---- 6. UniqueLowNibble (x == lut[x & 0x0F]) using SPECIES_128 ----

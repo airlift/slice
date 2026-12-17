@@ -417,26 +417,20 @@ public class TestByteSet
                 bufExcept[sweepOffset + pos] = (byte) memberSample;
             }
 
-            // Two hits in adjacent vectors: earlier hit must always win across all 4 unrolled blocks
-            int[] widths = {16, 32, 64};
-            for (int w : widths) {
-                for (int block = 1; block <= 5; block++) {
-                    int first = block * w - 1;
-                    int second = block * w;
-                    if (second < sweepLen) {
-                        bufAny[sweepOffset + first] = (byte) memberSample;
-                        bufAny[sweepOffset + second] = (byte) memberSample;
-                        assertThat(viewAny.indexOfAnyByte(set)).isEqualTo(first);
-                        bufAny[sweepOffset + first] = (byte) nonMemberSample;
-                        bufAny[sweepOffset + second] = (byte) nonMemberSample;
+            // The first hit must win even when the next vector starts with a hit.
+            for (int second = 16; second < sweepLen; second += 16) {
+                int first = second - 1;
+                bufAny[sweepOffset + first] = (byte) memberSample;
+                bufAny[sweepOffset + second] = (byte) memberSample;
+                assertThat(viewAny.indexOfAnyByte(set)).isEqualTo(first);
+                bufAny[sweepOffset + first] = (byte) nonMemberSample;
+                bufAny[sweepOffset + second] = (byte) nonMemberSample;
 
-                        bufExcept[sweepOffset + first] = (byte) nonMemberSample;
-                        bufExcept[sweepOffset + second] = (byte) nonMemberSample;
-                        assertThat(viewExcept.indexOfAnyByteExcept(set)).isEqualTo(first);
-                        bufExcept[sweepOffset + first] = (byte) memberSample;
-                        bufExcept[sweepOffset + second] = (byte) memberSample;
-                    }
-                }
+                bufExcept[sweepOffset + first] = (byte) nonMemberSample;
+                bufExcept[sweepOffset + second] = (byte) nonMemberSample;
+                assertThat(viewExcept.indexOfAnyByteExcept(set)).isEqualTo(first);
+                bufExcept[sweepOffset + first] = (byte) memberSample;
+                bufExcept[sweepOffset + second] = (byte) memberSample;
             }
         }
 
