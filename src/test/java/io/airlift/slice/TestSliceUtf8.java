@@ -2127,4 +2127,58 @@ public class TestSliceUtf8
         assertThatThrownBy(() -> isAscii(sample, sample.length(), 1)).isInstanceOf(IndexOutOfBoundsException.class);
         assertThatThrownBy(() -> isAscii(sample, sample.length() + 1, 0)).isInstanceOf(IndexOutOfBoundsException.class);
     }
+
+    @Test
+    public void testCaseAndWhitespaceTablesMatchJdkCharacter()
+    {
+        // Every code point must match the semantics of the original static initializer: case
+        // tables return Character.to{Lower,Upper,Title}Case for non-surrogates and the Unicode
+        // replacement character (U+FFFD) for surrogate code points; the white-space table
+        // follows Character.isWhitespace directly (which already returns false for surrogates).
+        // Running this test also forces every nested holder class to initialize, so its ~1.1M
+        // code-point build runs inside the JDK test suite at least once per build.
+        int[] lower = SliceUtf8.LowerCodePoints.TABLE;
+        int[] upper = SliceUtf8.UpperCodePoints.TABLE;
+        int[] title = SliceUtf8.TitleCodePoints.TABLE;
+        boolean[] whitespace = SliceUtf8.WhitespaceCodePoints.TABLE;
+
+        assertThat(lower.length).isEqualTo(MAX_CODE_POINT + 1);
+        assertThat(upper.length).isEqualTo(MAX_CODE_POINT + 1);
+        assertThat(title.length).isEqualTo(MAX_CODE_POINT + 1);
+        assertThat(whitespace.length).isEqualTo(MAX_CODE_POINT + 1);
+
+        int replacement = 0xFFFD;
+        for (int codePoint = 0; codePoint <= MAX_CODE_POINT; codePoint++) {
+            if (getType(codePoint) == SURROGATE) {
+                if (lower[codePoint] != replacement
+                        || upper[codePoint] != replacement
+                        || title[codePoint] != replacement
+                        || whitespace[codePoint]) {
+                    fail("Surrogate code point U+%04X must map to replacement (lower=%d, upper=%d, title=%d, whitespace=%s)".formatted(
+                            codePoint,
+                            lower[codePoint],
+                            upper[codePoint],
+                            title[codePoint],
+                            whitespace[codePoint]));
+                }
+            }
+            else {
+                int expectedLower = Character.toLowerCase(codePoint);
+                int expectedUpper = Character.toUpperCase(codePoint);
+                int expectedTitle = Character.toTitleCase(codePoint);
+                boolean expectedWhitespace = Character.isWhitespace(codePoint);
+                if (lower[codePoint] != expectedLower
+                        || upper[codePoint] != expectedUpper
+                        || title[codePoint] != expectedTitle
+                        || whitespace[codePoint] != expectedWhitespace) {
+                    fail("Code point U+%04X mismatch (lower %d vs %d, upper %d vs %d, title %d vs %d, whitespace %s vs %s)".formatted(
+                            codePoint,
+                            lower[codePoint], expectedLower,
+                            upper[codePoint], expectedUpper,
+                            title[codePoint], expectedTitle,
+                            whitespace[codePoint], expectedWhitespace));
+                }
+            }
+        }
+    }
 }
