@@ -66,32 +66,10 @@ public final class SliceUtf8
     private static final byte[] ASCII_LENGTHS = repeatedLengths(4 * 1024, (byte) 1);
     private static final long[] LENGTHS_BY_CONTINUATION_MASK = createLengthsByContinuationMask();
 
-    private static final int[] LOWER_CODE_POINTS;
-    private static final int[] UPPER_CODE_POINTS;
-    private static final int[] TITLE_CODE_POINTS;
-    private static final boolean[] WHITESPACE_CODE_POINTS;
-
-    static {
-        LOWER_CODE_POINTS = new int[MAX_CODE_POINT + 1];
-        UPPER_CODE_POINTS = new int[MAX_CODE_POINT + 1];
-        TITLE_CODE_POINTS = new int[MAX_CODE_POINT + 1];
-        WHITESPACE_CODE_POINTS = new boolean[MAX_CODE_POINT + 1];
-        for (int codePoint = 0; codePoint <= MAX_CODE_POINT; codePoint++) {
-            int type = Character.getType(codePoint);
-            if (type != Character.SURROGATE) {
-                LOWER_CODE_POINTS[codePoint] = Character.toLowerCase(codePoint);
-                UPPER_CODE_POINTS[codePoint] = Character.toUpperCase(codePoint);
-                TITLE_CODE_POINTS[codePoint] = Character.toTitleCase(codePoint);
-                WHITESPACE_CODE_POINTS[codePoint] = Character.isWhitespace(codePoint);
-            }
-            else {
-                LOWER_CODE_POINTS[codePoint] = REPLACEMENT_CODE_POINT;
-                UPPER_CODE_POINTS[codePoint] = REPLACEMENT_CODE_POINT;
-                TITLE_CODE_POINTS[codePoint] = REPLACEMENT_CODE_POINT;
-                WHITESPACE_CODE_POINTS[codePoint] = false;
-            }
-        }
-    }
+    // Case-fold and white-space tables live in per-feature nested classes so a feature only
+    // pays the ~1.1M Character.* lookups when it is actually called: callers that only need
+    // UTF-8 length, slicing, or validation never load any of them, and toUpperCase never
+    // triggers the lowercase or white-space loops. See LowerCodePoints etc. below.
 
     /**
      * Does the slice contain only 7-bit ASCII characters.
@@ -928,7 +906,7 @@ public final class SliceUtf8
             return Slices.wrappedBuffer(utf8, utf8Offset, utf8Length);
         }
         if ((utf8[utf8Offset + position] & 0xFF) >= 0x80) {
-            return translateCodePoints(utf8, utf8Offset, utf8Length, position, null, position, UPPER_CODE_POINTS);
+            return translateCodePoints(utf8, utf8Offset, utf8Length, position, null, position, UpperCodePoints.TABLE);
         }
 
         Slice translated = Slices.allocate(utf8Length);
@@ -943,7 +921,7 @@ public final class SliceUtf8
         while (position <= utf8Length - Long.BYTES) {
             long word = (long) LONG_HANDLE.get(utf8, utf8Offset + position);
             if ((word & TOP_MASK64) != 0) {
-                return translateCodePoints(utf8, utf8Offset, utf8Length, position, translated, position, UPPER_CODE_POINTS);
+                return translateCodePoints(utf8, utf8Offset, utf8Length, position, translated, position, UpperCodePoints.TABLE);
             }
             LONG_HANDLE.set(output, position, asciiWordToUpperCase(word));
             position += Long.BYTES;
@@ -951,7 +929,7 @@ public final class SliceUtf8
         while (position < utf8Length) {
             int value = utf8[utf8Offset + position] & 0xFF;
             if (value >= 0x80) {
-                return translateCodePoints(utf8, utf8Offset, utf8Length, position, translated, position, UPPER_CODE_POINTS);
+                return translateCodePoints(utf8, utf8Offset, utf8Length, position, translated, position, UpperCodePoints.TABLE);
             }
             output[position] = (value >= 'a' && value <= 'z') ? (byte) (value - ('a' - 'A')) : (byte) value;
             position++;
@@ -968,7 +946,7 @@ public final class SliceUtf8
             return Slices.wrappedBuffer(utf8, utf8Offset, utf8Length);
         }
         if ((utf8[utf8Offset + position] & 0xFF) >= 0x80) {
-            return translateCodePoints(utf8, utf8Offset, utf8Length, position, null, position, LOWER_CODE_POINTS);
+            return translateCodePoints(utf8, utf8Offset, utf8Length, position, null, position, LowerCodePoints.TABLE);
         }
 
         Slice translated = Slices.allocate(utf8Length);
@@ -981,7 +959,7 @@ public final class SliceUtf8
         while (position <= utf8Length - Long.BYTES) {
             long word = (long) LONG_HANDLE.get(utf8, utf8Offset + position);
             if ((word & TOP_MASK64) != 0) {
-                return translateCodePoints(utf8, utf8Offset, utf8Length, position, translated, position, LOWER_CODE_POINTS);
+                return translateCodePoints(utf8, utf8Offset, utf8Length, position, translated, position, LowerCodePoints.TABLE);
             }
             LONG_HANDLE.set(output, position, asciiWordToLowerCase(word));
             position += Long.BYTES;
@@ -989,7 +967,7 @@ public final class SliceUtf8
         while (position < utf8Length) {
             int value = utf8[utf8Offset + position] & 0xFF;
             if (value >= 0x80) {
-                return translateCodePoints(utf8, utf8Offset, utf8Length, position, translated, position, LOWER_CODE_POINTS);
+                return translateCodePoints(utf8, utf8Offset, utf8Length, position, translated, position, LowerCodePoints.TABLE);
             }
             output[position] = (value >= 'A' && value <= 'Z') ? (byte) (value + ('a' - 'A')) : (byte) value;
             position++;
@@ -1104,6 +1082,11 @@ public final class SliceUtf8
 
     private static Slice toTitleCaseCodePoints(byte[] utf8, int utf8Offset, int utf8Length)
     {
+        // Hoist the lookup tables to locals: initializing the holder classes triggers their
+        // <clinit> exactly once, and the rest of the loop is then plain array access.
+        boolean[] whitespace = WhitespaceCodePoints.TABLE;
+        int[] title = TitleCodePoints.TABLE;
+        int[] lower = LowerCodePoints.TABLE;
         // Output is allocated lazily on the first code point that changes; if nothing
         // changes the input buffer is returned wrapped, mirroring the upper/lower paths.
         Slice translatedUtf8 = null;
@@ -1133,12 +1116,12 @@ public final class SliceUtf8
                 // Invalid UTF-8 sequences are copied verbatim and do not start a new word.
                 translatedCodePoint = codePoint;
             }
-            else if (WHITESPACE_CODE_POINTS[codePoint]) {
+            else if (whitespace[codePoint]) {
                 wordStart = true;
                 translatedCodePoint = codePoint;
             }
             else {
-                translatedCodePoint = wordStart ? TITLE_CODE_POINTS[codePoint] : LOWER_CODE_POINTS[codePoint];
+                translatedCodePoint = wordStart ? title[codePoint] : lower[codePoint];
                 wordStart = false;
             }
 
@@ -1243,12 +1226,13 @@ public final class SliceUtf8
 
     private static int firstNonWhitespacePosition(byte[] utf8, int utf8Offset, int utf8Length)
     {
+        boolean[] whitespace = WhitespaceCodePoints.TABLE;
         int position = 0;
         boolean asciiRun = false;
         while (position < utf8Length) {
             int value = utf8[utf8Offset + position] & 0xFF;
             if (value < 0x80) {
-                if (!WHITESPACE_CODE_POINTS[value]) {
+                if (!whitespace[value]) {
                     break;
                 }
                 position++;
@@ -1267,7 +1251,7 @@ public final class SliceUtf8
             }
 
             int codePoint = tryGetCodePointAtRaw(utf8, utf8Offset, utf8Length, position);
-            if (codePoint < 0 || !WHITESPACE_CODE_POINTS[codePoint]) {
+            if (codePoint < 0 || !whitespace[codePoint]) {
                 break;
             }
             asciiRun = false;
@@ -1398,12 +1382,13 @@ public final class SliceUtf8
 
     private static int lastNonWhitespacePosition(byte[] utf8, int utf8Offset, int utf8Length, int minPosition)
     {
+        boolean[] whitespace = WhitespaceCodePoints.TABLE;
         int position = utf8Length;
         boolean asciiRun = false;
         while (minPosition < position) {
             int value = utf8[utf8Offset + position - 1] & 0xFF;
             if (value < 0x80) {
-                if (!WHITESPACE_CODE_POINTS[value]) {
+                if (!whitespace[value]) {
                     break;
                 }
                 position--;
@@ -1441,7 +1426,7 @@ public final class SliceUtf8
             if (codePoint < 0 || codePointLength != lengthOfCodePoint(codePoint)) {
                 break;
             }
-            if (!WHITESPACE_CODE_POINTS[codePoint]) {
+            if (!whitespace[codePoint]) {
                 break;
             }
             position -= codePointLength;
@@ -2840,5 +2825,90 @@ public final class SliceUtf8
         //    that matched.
         i64 = ((i64 & TOP_MASK64) >>> 1) & (~i64);
         return Long.bitCount(i64);
+    }
+
+    // Each holder below populates one lookup table on demand. The build loops are placed in
+    // static methods rather than a static initializer block so HotSpot applies on-stack
+    // replacement during the ~1.1M-iteration loop — a <clinit> body does not get the same
+    // aggressive compilation, and the difference is ~5x at cold start. Mapping surrogate code
+    // points to REPLACEMENT_CODE_POINT matches Character.getType(cp) == SURROGATE in the old
+    // static block: Character.to{Lower,Upper,Title}Case returns the surrogate unchanged there,
+    // so the fill is required for parity. Character.isWhitespace returns false for surrogates
+    // already, so the white-space table needs no surrogate fill.
+
+    static final class LowerCodePoints
+    {
+        static final int[] TABLE = buildLowerCodePoints();
+
+        private LowerCodePoints() {}
+
+        private static int[] buildLowerCodePoints()
+        {
+            int[] table = new int[MAX_CODE_POINT + 1];
+            for (int codePoint = 0; codePoint < MIN_SURROGATE; codePoint++) {
+                table[codePoint] = Character.toLowerCase(codePoint);
+            }
+            Arrays.fill(table, MIN_SURROGATE, MAX_SURROGATE + 1, REPLACEMENT_CODE_POINT);
+            for (int codePoint = MAX_SURROGATE + 1; codePoint <= MAX_CODE_POINT; codePoint++) {
+                table[codePoint] = Character.toLowerCase(codePoint);
+            }
+            return table;
+        }
+    }
+
+    static final class UpperCodePoints
+    {
+        static final int[] TABLE = buildUpperCodePoints();
+
+        private UpperCodePoints() {}
+
+        private static int[] buildUpperCodePoints()
+        {
+            int[] table = new int[MAX_CODE_POINT + 1];
+            for (int codePoint = 0; codePoint < MIN_SURROGATE; codePoint++) {
+                table[codePoint] = Character.toUpperCase(codePoint);
+            }
+            Arrays.fill(table, MIN_SURROGATE, MAX_SURROGATE + 1, REPLACEMENT_CODE_POINT);
+            for (int codePoint = MAX_SURROGATE + 1; codePoint <= MAX_CODE_POINT; codePoint++) {
+                table[codePoint] = Character.toUpperCase(codePoint);
+            }
+            return table;
+        }
+    }
+
+    static final class TitleCodePoints
+    {
+        static final int[] TABLE = buildTitleCodePoints();
+
+        private TitleCodePoints() {}
+
+        private static int[] buildTitleCodePoints()
+        {
+            int[] table = new int[MAX_CODE_POINT + 1];
+            for (int codePoint = 0; codePoint < MIN_SURROGATE; codePoint++) {
+                table[codePoint] = Character.toTitleCase(codePoint);
+            }
+            Arrays.fill(table, MIN_SURROGATE, MAX_SURROGATE + 1, REPLACEMENT_CODE_POINT);
+            for (int codePoint = MAX_SURROGATE + 1; codePoint <= MAX_CODE_POINT; codePoint++) {
+                table[codePoint] = Character.toTitleCase(codePoint);
+            }
+            return table;
+        }
+    }
+
+    static final class WhitespaceCodePoints
+    {
+        static final boolean[] TABLE = buildWhitespaceCodePoints();
+
+        private WhitespaceCodePoints() {}
+
+        private static boolean[] buildWhitespaceCodePoints()
+        {
+            boolean[] table = new boolean[MAX_CODE_POINT + 1];
+            for (int codePoint = 0; codePoint <= MAX_CODE_POINT; codePoint++) {
+                table[codePoint] = Character.isWhitespace(codePoint);
+            }
+            return table;
+        }
     }
 }
