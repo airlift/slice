@@ -207,21 +207,41 @@ public final class SizeOf
         return value == null ? 0 : DOUBLE_INSTANCE_SIZE;
     }
 
+    /**
+     * Estimates the retained size of an optional. For a present value, this is
+     * {@link #OPTIONAL_INSTANCE_SIZE} plus the size returned by {@code valueSize}.
+     * A null or empty optional contributes zero without calling {@code valueSize}.
+     * <p>
+     * Empty optionals still occupy memory. This estimate treats them as shared
+     * to avoid counting their size once per owner.
+     */
     public static <T> long sizeOf(Optional<T> optional, ToLongFunction<T> valueSize)
     {
         return optional != null && optional.isPresent() ? OPTIONAL_INSTANCE_SIZE + valueSize.applyAsLong(optional.get()) : 0;
     }
 
+    /**
+     * Returns {@link #OPTIONAL_INT_INSTANCE_SIZE} when present, or zero when null or empty.
+     * This follows the retained-size convention of {@link #sizeOf(Optional, ToLongFunction)}.
+     */
     public static long sizeOf(OptionalInt optional)
     {
         return optional != null && optional.isPresent() ? OPTIONAL_INT_INSTANCE_SIZE : 0;
     }
 
+    /**
+     * Returns {@link #OPTIONAL_LONG_INSTANCE_SIZE} when present, or zero when null or empty.
+     * This follows the retained-size convention of {@link #sizeOf(Optional, ToLongFunction)}.
+     */
     public static long sizeOf(OptionalLong optional)
     {
         return optional != null && optional.isPresent() ? OPTIONAL_LONG_INSTANCE_SIZE : 0;
     }
 
+    /**
+     * Returns {@link #OPTIONAL_DOUBLE_INSTANCE_SIZE} when present, or zero when null or empty.
+     * This follows the retained-size convention of {@link #sizeOf(Optional, ToLongFunction)}.
+     */
     public static long sizeOf(OptionalDouble optional)
     {
         return optional != null && optional.isPresent() ? OPTIONAL_DOUBLE_INSTANCE_SIZE : 0;

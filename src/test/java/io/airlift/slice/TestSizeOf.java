@@ -15,7 +15,16 @@ package io.airlift.slice;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.OptionalDouble;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
+import java.util.function.ToLongFunction;
+
 import static io.airlift.slice.SizeOf.instanceSize;
+import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.SizeOf.sizeOfByteArray;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.airlift.slice.SizeOf.sizeOfLongArray;
@@ -68,6 +77,39 @@ public class TestSizeOf
         // Test 8 elements difference
         long elementSizeTotal = sizeOfObjectArray(108) - sizeOfObjectArray(100);
         assertThat(elementSizeTotal).isIn(8 * 4L, 8 * 8L);
+    }
+
+    @Test
+    public void testOptionalSize()
+    {
+        List<String> measured = new ArrayList<>();
+        ToLongFunction<String> valueSize = value -> {
+            measured.add(value);
+            return 42;
+        };
+
+        assertThat(sizeOf(null, valueSize)).isZero();
+        assertThat(sizeOf(Optional.empty(), valueSize)).isZero();
+        assertThat(measured).isEmpty();
+
+        assertThat(sizeOf(Optional.of("value"), valueSize)).isEqualTo(instanceSize(Optional.class) + 42L);
+        assertThat(measured).containsExactly("value");
+    }
+
+    @Test
+    public void testPrimitiveOptionalSizes()
+    {
+        assertThat(sizeOf((OptionalInt) null)).isZero();
+        assertThat(sizeOf(OptionalInt.empty())).isZero();
+        assertThat(sizeOf(OptionalInt.of(0))).isEqualTo(instanceSize(OptionalInt.class));
+
+        assertThat(sizeOf((OptionalLong) null)).isZero();
+        assertThat(sizeOf(OptionalLong.empty())).isZero();
+        assertThat(sizeOf(OptionalLong.of(0))).isEqualTo(instanceSize(OptionalLong.class));
+
+        assertThat(sizeOf((OptionalDouble) null)).isZero();
+        assertThat(sizeOf(OptionalDouble.empty())).isZero();
+        assertThat(sizeOf(OptionalDouble.of(0))).isEqualTo(instanceSize(OptionalDouble.class));
     }
 
     @SuppressWarnings("unused")
